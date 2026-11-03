@@ -436,10 +436,40 @@ function renderOnboard(){
   updatePasswordRequirement();
   updateOpenWrtOnboarding();
 }
+function dockerCommandText(commands){
+  const lines=[];
+  let previousDirectory;
+  for(const command of commands){
+    const directory=command.directory||null;
+    if(lines.length&&directory===previousDirectory){
+      lines[lines.length-1]+=' && '+command.command;
+    }else{
+      const cd=directory?`cd '${directory.replaceAll("'", "'\"'\"'")}' && `:'';
+      lines.push(cd+command.command);
+    }
+    previousDirectory=directory;
+  }
+  // Preserve the confirmed order and stop on failure across directory changes.
+  return lines.join(' &&\n');
+}
+function dockerTargetVersion(c,action){
+  if(!['pull','pull_up','up'].includes(action))return '<span class="muted">Unchanged</span>';
+  if(c.update?.status==='pinned')return imageIdentity(c);
+  if(!['available','current','unverified'].includes(c.update?.status))return '<span class="muted">Unknown</span>';
+  const version=imageIdentity(c,true),available=c.update.status==='available';
+  return `<span class="${available?'available-version':''}">${version}</span>${action==='up'?'<small class="docker-version-source">Last checked</small>':''}`;
+}
+function dockerTargetTable(services,action){
+  const versionHelp='Last checked version for the configured image. Apply uses the locally downloaded image; pull first to download the checked update. Image tags may change after a check.';
+  return `<div class="docker-target-heading">Containers <span class="tag">${services.length}</span></div><table class="docker-target-table" aria-label="Containers and image versions"><colgroup><col class="docker-container-column"><col class="docker-image-column"><col class="docker-version-column"><col class="docker-version-column"></colgroup><thead><tr><th scope="col">Local container</th><th scope="col">Image</th><th scope="col">Current version</th><th scope="col">To version ${help('To version',versionHelp)}</th></tr></thead><tbody>${services.map(c=>`<tr><th scope="row">${e(c.container)}</th><td class="mono">${e(c.image)}</td><td class="mono">${imageIdentity(c)}</td><td class="mono">${dockerTargetVersion(c,action)}</td></tr>`).join('')}</tbody></table>`;
+}
 async function preview(action,targets){
-  const s=current();const plan=await api(`/servers/${s.id}/plan`,'POST',{action,targets});
-  const description={start:'Start the selected existing containers. Images and container configuration are unchanged.',stop:'Stop the selected containers. Their services will be unavailable until started again; containers and volumes are kept.',prune:'Remove all stopped containers (including their writable data), unused networks, dangling images and unused build cache on this server. Running containers and volumes are kept. This cleanup cannot be undone.',pull_up:'Pull the selected Compose services, then apply them with docker compose up -d. Apply starts only after all pulls succeed. Services may briefly restart.',pull:'Download images for the selected targets. Running containers keep their existing images until you apply them.',up:'Run docker compose up -d. Containers may be recreated and briefly unavailable. Compose dependencies are skipped for individual services.',restart:'Restart the selected containers. Services will be briefly unavailable. Restarting does not apply newly pulled images.'}[action];
-  modal(`${actionLabel(action)} on ${e(s.name)}`,`<p class="operation-description">${description}</p>${state.demo?'<p>This operation is simulated in the demo.</p>':''}${plan.commands.map(c=>`<div class="info-box"><h3>${e(c.label)}</h3><code class="code-block">${e(c.command)}</code>${c.directory?`<p class="hint">Working directory: ${e(c.directory)}</p>`:''}</div>`).join('')}<div class="form-error" role="alert"></div><div class="form-actions">${button('close','Cancel','','ghost')}${button('execute',`Confirm ${action==='pull_up'?'pull & apply':action==='up'?'apply':action}`,'',['restart','stop','prune'].includes(action)?'danger':'primary',`data-server="${e(s.id)}"`)}</div>`,true);
+  const s=current(),selected=new Set(targets);
+  const services=(s.services||[]).filter(c=>selected.has(c.id)||(c.project&&selected.has('group:'+c.project)));
+  const plan=await api(`/servers/${s.id}/plan`,'POST',{action,targets});
+  const summary=action==='prune'?'<p class="docker-prune-scope">Entire Docker host: remove stopped containers and their writable data, unused networks, dangling images and unused build cache. This cannot be undone.</p>':dockerTargetTable(services,action);
+  modal(`${actionLabel(action)} on ${e(s.name)}`,`${summary}<details class="docker-command-details"><summary>${icon('chevron','chevron')}<span>Commands</span><small>${count(plan.commands.length,'command')}</small></summary><pre class="code-block" aria-label="Docker commands"><code>${e(dockerCommandText(plan.commands))}</code></pre></details>${state.demo?'<p class="hint docker-demo-note">This operation is simulated in the demo.</p>':''}<div class="form-error" role="alert"></div><div class="form-actions">${button('close','Cancel','','ghost')}${button('execute',`Confirm ${action==='pull_up'?'pull & apply':action==='up'?'apply':action}`,'',['restart','stop','prune'].includes(action)?'danger':'primary',`data-server="${e(s.id)}"`)}</div>`,true);
+  $('.modal').classList.add('docker-action-modal');
   state.plan=plan;
 }
 async function userManagement(){const users=await api('/users');modal('Manage users',`<p>Administrators manage hosts and Docker. Users can view every server and dismiss their own notifications.</p><div>${users.map(u=>`<div class="user-row"><div class="avatar">${e(u.name.slice(0,2).toUpperCase())}</div><b>${e(u.name)}</b><span class="tag ${u.mfa_enabled?'green':''}">2FA ${u.mfa_enabled?'on':'off'}</span><span class="tag ${u.role==='admin'?'green':''}">${e(u.role)}</span>${u.id!==state.user.id?iconButton('remove-user','Remove '+u.name,'trash',`data-id="${e(u.id)}" data-name="${e(u.name)}"`):'<span class="tag">You</span>'}</div>`).join('')}</div><hr class="section-rule"><h3>Add a user</h3><form id="user-form"><div class="form-grid"><label>Username<input name="name" required maxlength="80" autocomplete="off"></label><label>Access level<select name="role"><option value="user">User · read only</option><option value="admin">Administrator</option></select></label><label class="full">Password<input name="password" type="password" minlength="12" required autocomplete="new-password" placeholder="At least 12 characters"></label></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">Add user</button></div></form>`);}

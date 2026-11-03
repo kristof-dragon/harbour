@@ -126,6 +126,14 @@ and [WAL concurrency](https://www.sqlite.org/wal.html).
 
 ### Docker operation output
 
+Docker confirmations show the selected local container names, images, current
+versions and last checked target versions in a compact table. Commands are
+collapsed by default in one continuous block. Consecutive commands in the same
+directory share one `cd` and are chained with `&&`; multi-stack pulls still finish
+before any apply starts. Apply uses locally downloaded images, so its target
+column identifies the last checked version rather than guaranteeing the local
+image matches it. Missing version checks remain unknown.
+
 The operation progress dialog updates Docker pull layers and Compose container
 statuses in place. Output uses terminal cursor movements, with plain text kept
 in the job history (up to 60,000 characters). Closing and reopening the dialog
