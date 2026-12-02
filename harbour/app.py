@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from . import __version__, auth, call_endpoint, call_tests, collector_setup, cpu, demo, history, install_artifacts, logins, network, network_incidents, notifications, polling, recording, remote_probe, resources, ssh, store, volumes
 from .auth import authenticated, admin
+from .docker_updates import merge_inventory, preserve_update_checks
 from . import network_diagnostics, network_reports, footprint, bridge, resource_limits, resource_settings, warning_events, modem
 
 pool = ThreadPoolExecutor(max_workers=4)
@@ -54,27 +55,6 @@ def get_server(id_):
     return server
 
 
-def preserve_update_checks(services, previous):
-    """Reconcile local image IDs with the last registry check, including recreations."""
-    old = {s['id']: s for s in previous}
-    identities = {}
-    for service in previous:
-        identity = (service.get('project'), service['name'] if service.get('project') else service['container'])
-        identities.setdefault(identity, []).append(service)
-    for service in services:
-        identity = (service.get('project'), service['name'] if service.get('project') else service['container'])
-        matches = identities.get(identity, [])
-        prior = old.get(service['id']) or (matches[0] if len(matches) == 1 else {})
-        if prior.get('image') != service['image'] or prior.get('platform') != service.get('platform'):
-            continue
-        update = prior.get('update', {})
-        if prior.get('image_id') == service['image_id']:
-            service['update'] = remote_probe.classify_update(service, update) if update else service['update']
-        elif update.get('status') in {'available', 'current', 'unverified'} and remote_probe.image_matches_update(service, update):
-            # The checked platform image is now running, on either image store.
-            service['update'] = remote_probe.classify_update(service, {**update, 'version': service.get('version')})
-
-
 def resource_lock(id_):
     with locks_guard:
         return resource_locks.setdefault(id_, threading.Lock())
@@ -86,10 +66,10 @@ def refresh_server(id_, updates=False):
     lock = resource_lock(id_)
     lock.acquire()
     poll_resources(server, lock, raise_errors=True)
-    refresh_inventory(id_, updates)
+    return refresh_inventory(id_, updates)
 
 
-def refresh_inventory(id_, updates=False):
+def refresh_inventory(id_, updates=False, targets=()):
     """Merge Docker inventory without overwriting independently sampled resources."""
     server = get_server(id_)
     try:
@@ -102,8 +82,12 @@ def refresh_inventory(id_, updates=False):
                 for service in result.get('services', []):
                     service['update']['checked'] = time.time()
         else:
-            result = ssh.request(server, {'operation': 'snapshot', 'updates': updates,
-                                         'server_type': server['server_type'], 'resources': False})
+            payload = {'operation': 'snapshot', 'updates': updates, 'server_type': server['server_type'], 'resources': False}
+            if targets:
+                payload['update_targets'] = targets
+            elif updates and (examined := json.loads(server['snapshot']).get('update_examined')):
+                payload['examined_containers'] = examined
+            result = ssh.request(server, payload)
         with store.db() as con:
             con.execute('BEGIN IMMEDIATE')
             row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
@@ -111,15 +95,13 @@ def refresh_inventory(id_, updates=False):
                 return
             snapshot = json.loads(row['snapshot'])
             services = result.get('services', [])
-            if not updates:
-                preserve_update_checks(services, snapshot.get('services', []))
-            snapshot['services'] = services
+            failures = merge_inventory(snapshot, services, updates, targets, time.time())
             snapshot['docker'] = result.get('docker')
             if snapshot.get('metrics'):
                 snapshot['metrics']['docker'] = result.get('docker')
             snapshot.pop('docker_error', None)
             con.execute('UPDATE servers SET snapshot=?,update_checked=? WHERE id=?',
-                        (json.dumps(snapshot), time.time() if updates else row['update_checked'], id_))
+                        (json.dumps(snapshot), time.time() if updates and not targets and not failures else row['update_checked'], id_))
             warning_events.observe_inventory(con, dict(row), snapshot, time.time())
     except Exception as exc:
         # A Docker/registry failure must not mark a responding host down or insert
@@ -134,11 +116,15 @@ def refresh_inventory(id_, updates=False):
                 warning_events.observe_inventory(con, dict(row), snapshot, time.time(), snapshot['docker_error'])
         raise
     clear_resolved_warning_dismissals(id_)
+    return failures
 
 
 def poll_one(server, lock):
     try:
-        refresh_inventory(server['id'], not server.get('_details_only') and time.time() - server['update_checked'] > history.policy()['update_check_hours']*3600)
+        now = time.time()
+        due = now - server['update_checked'] > history.policy()['update_check_hours']*3600
+        retry_after = json.loads(server['snapshot']).get('update_retry_after', 0)
+        refresh_inventory(server['id'], not server.get('_details_only') and (now >= retry_after if retry_after else due))
     except Exception:
         pass  # Persisted on the server and surfaced in the dashboard.
     finally:
@@ -586,12 +572,11 @@ def public_server(server, user):
         if hidden:
             warning['hidden'] = True
     for s in services:
-        # Reclassify cached checks too, so an upgrade immediately clears old
-        # same-version badges without waiting for the next registry interval.
+        # Apply the same digest comparison to snapshots from older installations.
         s['update'] = remote_probe.classify_update(s, s.get('update', {}))
         key = (s["project"] + "/" + s["name"]) if s["project"] else s["container"]
         s["notification_key"] = key
-        s["dismissed"] = (key, s.get("update", {}).get("digest")) in dismissed
+        s["dismissed"] = (key, store.image_dismissal_digest(s)) in dismissed
     return {"id": server["id"], "name": server["name"], "host": server["host"], "port": server["port"],
             "username": server["username"], "fingerprint": server["fingerprint"], "checked": server["checked"],
             "update_checked": server["update_checked"], "error": server["error"], "stale": stale,
@@ -1200,7 +1185,7 @@ def execute_action(id_: str, body: ExecuteInput, user=Depends(admin)):
 def target_names(server, action, targets):
     if action == 'prune':
         return ['Entire Docker host']
-    if action in {'refresh', 'check'}:
+    if action == 'refresh' or action == 'check' and not targets:
         return ['Server resources' if action == 'refresh' else 'All container images']
     services = json.loads(server['snapshot']).get('services', []) if server else []
     names = []
@@ -1313,8 +1298,12 @@ def work_job(server, action, targets, commands, job_id, lock):
         output = ""
         status = "succeeded"
         if action in {"refresh", "check"}:
-            refresh_server(server["id"], action == "check")
-            output = "Demo readings refreshed." if store.DEMO else "Readings refreshed."
+            failures = refresh_inventory(server['id'], True, targets) if action == 'check' else refresh_server(server['id'])
+            if failures:
+                status = 'failed'
+                output = 'Image check incomplete. Successful image results were saved.\n' + '\n'.join(failures)
+            else:
+                output = "Demo readings refreshed." if store.DEMO else "Readings refreshed."
         elif store.DEMO:
             for index, command in enumerate(commands or []):
                 event_update({'kind': 'step', 'completed': index, 'total': len(commands), 'label': command['label']})
@@ -1372,9 +1361,20 @@ def refresh_all(user=Depends(admin)):
     return {'jobs': jobs, 'errors': errors}
 
 
+class ImageCheckInput(Input):
+    targets: list[str] = Field(min_length=1, max_length=200)
+
+
 @app.post("/api/servers/{id_}/check-updates")
-def check_updates(id_: str, user=Depends(admin)):
-    return queue_job(id_, "check", [], user)
+def check_updates(id_: str, body: ImageCheckInput | None = None, user=Depends(admin)):
+    targets = body.targets if body else []
+    with queue_guard:
+        pending = store.rows("SELECT id,targets FROM jobs WHERE server_id=? AND action='check' AND status IN ('queued','running')", (id_,))
+        for row in pending:
+            covered = json.loads(row['targets'])
+            if not covered or targets and set(targets) <= set(covered):
+                return {'id': row['id']}
+        return queue_job(id_, "check", targets, user)
 
 
 @app.get("/api/jobs/{id_}")
@@ -1421,7 +1421,7 @@ def dismiss(body: DismissInput, user=Depends(authenticated)):
     service = next((s for s in server.get("services", []) if s["id"] == body.service_id), None)
     if not service or service.get("update", {}).get("status") != "available":
         raise HTTPException(400, "This update is no longer available")
-    store.execute("INSERT OR IGNORE INTO dismissals VALUES (?,?,?,?)", (user["id"], body.server_id, service["notification_key"], service["update"]["digest"]))
+    store.execute("INSERT OR IGNORE INTO dismissals VALUES (?,?,?,?)", (user["id"], body.server_id, service["notification_key"], store.image_dismissal_digest(service)))
     return {"ok": True}
 
 
@@ -1449,7 +1449,7 @@ def dismiss_all(user=Depends(authenticated), kind: Literal['all', 'warnings', 'u
         for service in server.get('services', []) if kind in {'all', 'updates'} else []:
             update = service.get('update', {})
             if update.get('status') == 'available' and update.get('digest') and not service['dismissed']:
-                records.append((user['id'], server['id'], service['notification_key'], update['digest']))
+                records.append((user['id'], server['id'], service['notification_key'], store.image_dismissal_digest(service)))
     with store.db() as con:
         con.execute('BEGIN IMMEDIATE')
         con.executemany('INSERT OR IGNORE INTO dismissals VALUES (?,?,?,?)', records)

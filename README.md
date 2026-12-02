@@ -130,9 +130,19 @@ Docker confirmations show the selected local container names, images, current
 versions and last checked target versions in a compact table. Commands are
 collapsed by default in one continuous block. Consecutive commands in the same
 directory share one `cd` and are chained with `&&`; multi-stack pulls still finish
-before any apply starts. Apply uses locally downloaded images, so its target
-column identifies the last checked version rather than guaranteeing the local
-image matches it. Missing version checks remain unknown.
+before any apply starts. Both apply paths honour the project's Compose policy.
+A pull retries once on a temporary registry connection error.
+The task output identifies the failed step and stack.
+
+Harbour compares the running container with the configured tag for its platform.
+A changed digest can identify a rebuild even when release labels match or are
+missing. A tag pointing to a known older version is marked **Older target**.
+Incomplete checks retain successful results and previously detected updates
+for unchanged containers. Activity lists failed lookups, and the host's image
+check timestamp records the last complete check. Pull previews refresh stale
+registry readings and display the latest results while the dialog is open.
+Standalone Apply follows the project's Compose policy. Its target column shows
+the last registry reading.
 
 The operation progress dialog updates Docker pull layers and Compose container
 statuses in place. Output uses terminal cursor movements, with plain text kept

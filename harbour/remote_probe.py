@@ -232,62 +232,73 @@ def compare_versions(running, candidate):
     return (new > old) - (new < old)
 
 
-def image_matches_update(service, update):
+def running_image_match(service, update):
     # Classic Docker exposes the config ID; the containerd store exposes an
     # index/image ID and the actual container's platform manifest separately.
     manifest = service.get('image_manifest_digest')
     if manifest and update.get('manifest_digest'):
         return manifest == update['manifest_digest']
-    return bool(update.get('digest')) and service.get('image_id') == update['digest']
+    image_id = service.get('image_id')
+    if image_id and image_id in (update.get('digest'), update.get('manifest_digest')):
+        return True
+    comparable = {'config': 'digest', 'manifest': 'manifest_digest'}.get(service.get('image_id_kind'))
+    if image_id and comparable and update.get(comparable):
+        return False
+    return None
+
+
+def image_id_kind(image, image_id):
+    descriptor = image.get('Descriptor') or {}
+    if descriptor:
+        if descriptor.get('digest') == image_id:
+            return {'application/vnd.oci.image.index.v1+json': 'index',
+                    'application/vnd.docker.distribution.manifest.list.v2+json': 'index',
+                    'application/vnd.oci.image.manifest.v1+json': 'manifest',
+                    'application/vnd.docker.distribution.manifest.v2+json': 'manifest'}.get(descriptor.get('mediaType'))
+        return None
+    if image.get('Id') == image_id and not any(ref.endswith('@' + image_id) for ref in image.get('RepoDigests') or []):
+        return 'config'
+    return None
 
 
 def classify_update(service, update):
-    """Apply the version policy to fresh checks and previously stored checks."""
-    if update.get('status') not in {'available', 'current', 'unverified'}:
+    """Compare immutable identities for the running platform, then describe the change."""
+    if update.get('status') not in {'available', 'current', 'older', 'unverified'}:
         return dict(update)
-    result = {k: v for k, v in update.items() if k not in {'reason', 'error'}}
-    if image_matches_update(service, update):
+    result = dict(update)
+    match = running_image_match(service, update)
+    if match is True:
         result.update(status='current', reason='The running image matches the checked image.')
+        return result
+    if match is None:
+        result.update(status='unverified', reason='Comparable running and registry image digests are unavailable.')
         return result
     precedence = compare_versions(service.get('version'), update.get('version'))
     if precedence == 1:
         result.update(status='available', reason='A newer version is available for the configured image tag.')
     elif precedence == 0:
-        result.update(status='current', reason='The version is unchanged. Image rebuilds do not trigger update notifications.')
+        result.update(status='available', reason='The configured tag points to a different image with the same version label.')
     elif precedence == -1:
-        result.update(status='current', reason='The checked version is older than the running version.')
+        result.update(status='older', reason='The configured tag points to an older version than the running image.')
     else:
-        result.update(status='unverified', reason='A newer version could not be verified from the image labels. A different digest alone is not an update.')
+        result.update(status='available', reason='The configured tag points to a different image. The version labels cannot be ordered.')
     return result
 
 
-def available_version(image, manifest, config_digest):
-    """Read labels from the exact remote manifest, never a tag that may have moved."""
-    entries = manifest if isinstance(manifest, list) else [manifest]
-    candidates = []
-    for entry in entries:
-        data = entry.get('SchemaV2Manifest') or entry.get('OCIManifest') or entry
-        if data.get('config', {}).get('digest') != config_digest:
-            continue
-        version = image_version(data.get('annotations') or {})
-        if version:
-            return version
-        digest = entry.get('Descriptor', {}).get('digest')
-        if digest and re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
-            candidates.append(digest)
-    if len(set(candidates)) != 1:
-        return None
+def registry_config(image, manifest_digest, timeout):
+    """Fetch the selected platform config without downloading image layers."""
+    if not manifest_digest or not re.fullmatch(r'sha256:[a-f0-9]{64}', manifest_digest):
+        return {}
     repository = image.split('@')[0]
     if ':' in repository.rsplit('/', 1)[-1]:
         repository = repository.rsplit(':', 1)[0]
     try:
-        # Optional Buildx uses the host's existing Docker registry credentials.
-        # This fetches configuration metadata only; no image layers are pulled.
-        config = json.loads(run(['docker', 'buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}',
-                                 repository + '@' + candidates[0]], timeout=20))
-        return image_version((config.get('config') or {}).get('Labels') or {})
-    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, AttributeError):
-        return None  # A missing label/plugin never converts a valid update check to failure.
+        raw = run(['docker', 'buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}',
+                   repository + '@' + manifest_digest], timeout=timeout)
+        config = json.loads(raw)
+        return config if isinstance(config, dict) else {}
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError):
+        return {}
 
 
 def inventory():
@@ -334,6 +345,7 @@ def inventory():
             "id": c["Id"], "name": name, "container": c["Name"].lstrip("/"),
             "project": project, "image": c["Config"]["Image"], "image_id": c["Image"],
             "image_manifest_digest": manifest.get('digest'),
+            "image_id_kind": image_id_kind(image, c["Image"]),
             "version": image_version(image_labels) or image_version(manifest.get('annotations') or {}),
             "state": c["State"]["Status"], "health": c["State"].get("Health", {}).get("Status"),
             "started": c["State"].get("StartedAt"), "ports": ports,
@@ -963,27 +975,33 @@ def timezone_info():
             "local_time": local.isoformat(timespec="seconds")}
 
 
+def platform_matches(platform, candidate):
+    if not all(platform.get(k) and platform[k] == candidate.get(k) for k in ('os', 'architecture')):
+        return False
+    default = 'v8' if platform['architecture'] == 'arm64' else ''
+    variant = platform.get('variant') or default
+    return not variant or variant == (candidate.get('variant') or default)
+
+
 def remote_image_identity(manifest, platform):
-    """Keep both digests of the selected platform; indexes aren't config IDs."""
+    """Keep both digests and annotations from the selected platform only."""
     entries = manifest if isinstance(manifest, list) else [manifest]
     matches = []
     for entry in entries:
-        descriptor = entry.get("Descriptor", {})
-        remote_platform = descriptor.get("platform", {})
-        if remote_platform:
-            if any(remote_platform.get(k, "") != platform.get(k, "") for k in ("os", "architecture")):
-                continue
-            if platform.get("variant") and remote_platform.get("variant", "") != platform["variant"]:
-                continue
-        data = entry.get("SchemaV2Manifest") or entry.get("OCIManifest") or entry
-        digest = data.get("config", {}).get("digest")
-        if digest:
-            matches.append((digest, descriptor.get('digest')))
-    configs = {config for config, _ in matches}
-    manifests = {digest for _, digest in matches}
-    if len(configs) != 1:
+        descriptor = entry.get('Descriptor') or {}
+        remote_platform = descriptor.get('platform') or {}
+        if remote_platform and not platform_matches(platform, remote_platform):
+            continue
+        if not remote_platform and len(entries) > 1:
+            continue
+        data = entry.get('SchemaV2Manifest') or entry.get('OCIManifest') or entry
+        config = data.get('config', {}).get('digest')
+        if config:
+            matches.append((config, descriptor.get('digest'), image_version(data.get('annotations') or {}), bool(remote_platform)))
+    if len(set(matches)) != 1:
         return None
-    return {'digest': next(iter(configs)), 'manifest_digest': next(iter(manifests)) if len(manifests) == 1 else None}
+    config, manifest_digest, version, platform_verified = matches[0]
+    return dict(digest=config, manifest_digest=manifest_digest, version=version, platform_verified=platform_verified)
 
 
 def remote_config_digest(manifest, platform):
@@ -991,23 +1009,44 @@ def remote_config_digest(manifest, platform):
     return identity['digest'] if identity else None
 
 
-def check_updates(services):
+def registry_candidate(service, deadline):
+    image, platform = service['image'], service['platform']
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {'error': 'Image check time budget exhausted.', 'deferred': True}
+    raw = json.loads(run(['docker', 'manifest', 'inspect', '--verbose', image], timeout=min(45, remaining)))
+    identity = remote_image_identity(raw, platform)
+    if not identity:
+        return {'error': 'Registry did not return an unambiguous image for this platform.'}
+    if running_image_match(service, identity):
+        identity['version'] = service.get('version') or identity['version']
+        identity['platform_verified'] = True
+    remaining = deadline - time.monotonic()
+    if remaining > 0 and (not identity['platform_verified'] or not identity['version'] and not running_image_match(service, identity)):
+        config = registry_config(image, identity['manifest_digest'], min(20, remaining))
+        identity['platform_verified'] = identity['platform_verified'] or platform_matches(platform, config)
+        identity['version'] = identity['version'] or image_version((config.get('config') or {}).get('Labels') or {})
+    return identity
+
+
+def check_updates(services, deadline=None):
     cache = {}
+    deadline = time.monotonic() + 720 if deadline is None else deadline
     for s in services:
-        image = s["image"]
-        if "@sha256:" in image or image.startswith("sha256:"):
-            s["update"] = {"status": "pinned", "checked": time.time()}
+        image = s['image']
+        if '@sha256:' in image or image.startswith('sha256:'):
+            s['update'] = {'status': 'pinned', 'checked': time.time()}
             continue
-        key = (image, json.dumps(s["platform"], sort_keys=True))
+        key = (image, json.dumps(s['platform'], sort_keys=True))
         if key not in cache:
             try:
-                raw = json.loads(run(["docker", "manifest", "inspect", "--verbose", image], timeout=45))
-                identity = remote_image_identity(raw, s["platform"])
-                cache[key] = {**identity, "version": s.get('version') if image_matches_update(s, identity) else available_version(image, raw, identity['digest'])} if identity else {"error": "Registry did not return an unambiguous image for this platform."}
+                cache[key] = registry_candidate(s, deadline)
             except Exception as exc:
-                cache[key] = {"error": str(exc)[:400]}
+                cache[key] = {'error': str(exc)[:400]}
         result = cache[key]
-        s["update"] = classify_update(s, {**result, "checked": time.time(), "status": "unknown" if "error" in result else 'available'})
+        if result.get('platform_verified') is False and not running_image_match(s, result):
+            result = {'error': 'Could not verify the registry image platform.'}
+        s['update'] = classify_update(s, {**result, 'checked': time.time(), 'status': 'unknown' if 'error' in result else 'available'})
     return services
 
 
@@ -1072,6 +1111,24 @@ def plan(services, action, targets):
         argv = ["docker", "pull", s["image"]] if action == "pull" else ["docker", action, s["id"]]
         commands.append({"argv": argv, "cwd": None, "label": s["container"]})
     return commands
+
+
+def execute_docker_step(command, verb, emit):
+    timeout = 1800 if verb == 'pull' else 300
+    for attempt in range(2):
+        try:
+            if emit:
+                return run_stream(command['argv'], emit, timeout=timeout, cwd=command['cwd'])
+            return run(command['argv'], timeout=timeout, cwd=command['cwd'])
+        except RuntimeError as exc:
+            transient = ('tls handshake timeout', 'i/o timeout', 'connection reset by peer',
+                         'unexpected eof', 'temporary failure in name resolution',
+                         '502 bad gateway', '503 service unavailable', '504 gateway timeout')
+            if verb != 'pull' or attempt or not any(message in str(exc).lower() for message in transient):
+                raise
+            if emit:
+                emit({'kind': 'output', 'text': '\nTemporary registry failure. Retrying this pull once.\n'})
+            time.sleep(2)
 
 
 def ssh_session_processes(output):
@@ -1370,10 +1427,15 @@ def handle(request, emit=None):
         raise ValueError("Docker operations are disabled for plain servers")
     if operation == 'execute' and emit:
         emit({'kind': 'phase', 'phase': 'inventory', 'label': 'Reading Docker container inventory'})
+    check_deadline = time.monotonic() + 720
     services = inventory() if docker else []
     if operation == "snapshot":
         if request.get("updates"):
-            services = check_updates(services)
+            targets = set(request.get('update_targets') or [])
+            examined = set(request.get('examined_containers') or [])
+            selected = [s for s in services if s['id'] not in examined and
+                        (not targets or s['id'] in targets or (s.get('project') and 'group:' + s['project'] in targets))]
+            check_updates(selected, check_deadline)
         if request.get('resources') is False:
             return {'services': services, 'docker': run(['docker', 'version', '--format', '{{.Server.Version}}']).strip() if docker else None}
         return {"metrics": metrics(docker=docker), "services": services}
@@ -1393,17 +1455,22 @@ def handle(request, emit=None):
             raise ValueError("Server state changed after the preview. Refresh and confirm a new plan.")
         completed = []
         for index, command in enumerate(commands):
+            verb = request['action']
+            if verb == 'pull_up':
+                verb = 'pull' if index < len(commands) // 2 else 'up'
+            label = verb + ' · ' + command['label']
             try:
                 if emit:
-                    verb = next((v for v in ('pull', 'up', 'restart', 'start', 'stop', 'prune') if v in command['argv']), request['action'])
-                    emit({'kind': 'step', 'completed': index, 'total': len(commands), 'label': verb + ' · ' + command['label']})
-                    output = run_stream(command['argv'], emit, timeout=300, cwd=command['cwd'])
+                    emit({'kind': 'step', 'completed': index, 'total': len(commands), 'label': label})
+                output = execute_docker_step(command, verb, emit)
+                if emit:
                     emit({'kind': 'completed', 'completed': index+1, 'total': len(commands)})
-                else:
-                    output = run(command["argv"], timeout=300, cwd=command["cwd"])
-                completed.append(command["label"] + ":\n" + output[-12000:])
+                completed.append(label + ":\n" + output[-12000:])
             except Exception as exc:
-                return {"ok": False, "output": "\n".join(completed + [command["label"] + ": " + str(exc)])[-60000:], "completed": len(completed)}
+                failure = f'Step {index+1}/{len(commands)} failed ({label}): {exc}'
+                if request['action'] == 'pull_up' and verb == 'pull':
+                    failure += '\nApply did not start.'
+                return {"ok": False, "output": "\n".join(completed + [failure])[-60000:], "completed": len(completed)}
         return {"ok": True, "output": "\n".join(completed)[-60000:], "completed": len(completed)}
     raise ValueError("Unsupported operation")
 
