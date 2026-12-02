@@ -308,6 +308,10 @@ def request(server, payload, on_event=None, cancel=None):
                 chunk = channel.recv(65536)
                 if frames:
                     frames.feed(chunk)
+                    # Each remote Docker step enforces its own runtime limit.
+                    # A healthy multi-step job can outlive the SSH silence limit.
+                    if chunk:
+                        deadline = time.monotonic() + 900
                 else:
                     output.extend(chunk)
             if channel.recv_stderr_ready():

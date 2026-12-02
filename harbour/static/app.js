@@ -100,6 +100,7 @@ async function load(initial=false){
       state.lastJobs.set(job.id,job.status);
     }
     if(initial || !$('#shell'))renderShell(); else {renderSidebar();renderTop();renderMain();}
+    refreshDockerPreview();
     if(state.notices)renderNotices();
   } catch(err){if(initial)toast(err.message,true);else if($('#connection-status'))$('#connection-status').textContent='Dashboard connection lost · retrying';}
 }
@@ -192,6 +193,8 @@ function renderMain(){
 }
 function updateTag(s){
   const u=s.update||{},title=e(u.reason||u.error||'Checks the configured image tag, not newer version tags');
+  if(u.error&&u.status==='available')return `<span class="tag" title="${e(u.error)}">Last known update · check failed</span>`;
+  if(u.status==='older')return `<span class="tag" title="${title}">Older target</span>`;
   if(u.status==='available')return `<span class="tag ${s.dismissed?'':'blue'}" title="${title}">${s.dismissed?'Dismissed':icon('download')+' Update'}</span>`;
   if(u.status==='current')return `<span class="tag green" title="${title}">Current</span>`;
   return `<span class="tag" title="${title}">${u.status==='pinned'?'Pinned':u.status==='unknown'?'Check failed':u.status==='unverified'?'Version unverified':'Not checked'}</span>`;
@@ -217,12 +220,15 @@ function combinedContainerStatus(statuses){
 function statusIcon(kind,status,cls='group-icon'){
   return `<span class="${cls} status-icon status-${status.tone}" role="img" aria-label="${e(status.label)}" title="${e(status.label)}">${icon(kind)}</span>`;
 }
-function activityContainerStatus(job,server){
-  if(['refresh','prune'].includes(job.action))return {tone:'grey',label:'Server operation · no container target'};
-  const services=server.services||[];
-  if(job.action==='check')return combinedContainerStatus(services.map(containerStatus));
+function jobTargets(job){
   let targets=job.targets||[];
   if(typeof targets==='string'){try{targets=JSON.parse(targets);}catch{targets=[];}}
+  return Array.isArray(targets)?targets:[];
+}
+function activityContainerStatus(job,server){
+  if(['refresh','prune'].includes(job.action))return {tone:'grey',label:'Server operation · no container target'};
+  const services=server.services||[],targets=jobTargets(job);
+  if(job.action==='check'&&!targets.length)return combinedContainerStatus(services.map(containerStatus));
   const selected=new Map(),missing=[],names=job.target_names||[];
   for(const target of targets){
     const matches=services.filter(c=>c.id===target||(c.project&&'group:'+c.project===target));
@@ -293,12 +299,15 @@ function renderContainers(s){
 }
 function imageIdentity(c,update=false){
   const value=update?c.update?.version:c.version;
-  if(value)return e(value);
-  const digest=update?c.update?.digest:c.image_id;
+  const digest=update?(c.update?.manifest_digest||c.update?.digest):(c.image_manifest_digest||c.image_id);
+  if(value){
+    const sameLabel=c.update?.status==='available'&&c.version===c.update.version;
+    return e(value)+(sameLabel&&digest?' · '+e(digest.replace('sha256:','').slice(0,12)):'');
+  }
   const last=c.image.split('/').at(-1),tag=last.includes(':')?last.split(':').at(-1):'latest';
   return e((update?'Version unavailable':tag)+' · '+(digest?digest.replace('sha256:','').slice(0,12):'ID unavailable'));
 }
-function serviceVersions(c){return `<span class="running-version" title="Running image version, or configured tag and immutable image ID">Running ${imageIdentity(c)}</span>${c.update?.status==='available'?`<span class="available-version" title="Newer version confirmed from image metadata for the configured tag.">Available ${imageIdentity(c,true)}</span>`:''}`;}
+function serviceVersions(c){return `<span class="running-version" title="Running image version, or configured tag and immutable image ID">Running ${imageIdentity(c)}</span>${c.update?.status==='available'?`<span class="available-version" title="${e(c.update.reason||'Different image for the configured tag')}">${c.update.error?'Last known':'Available'} ${imageIdentity(c,true)}</span>`:''}`;}
 function renderService(c,standalone=false){
   const active=c.state==='running',status=containerStatus(c);const key='service:'+c.id;
   return `<details class="service ${standalone?'standalone':''}" data-open="${e(key)}" ${state.open.has(key)?'open':''}><summary class="service-summary"><span class="flex">${admin()?`<input type="checkbox" data-select="${e(c.id)}" aria-label="Select ${e(c.name)} service" ${serviceSelected(c)?'checked':''}>`:''}${icon('chevron','chevron')}</span>${statusIcon('box',status)}<div class="service-title"><b>${e(c.name)}</b><small>${e(c.image)}</small><span class="service-versions">${serviceVersions(c)}</span></div><span class="state status-text status-${status.tone}" title="${e(status.label)}"><span class="dot"></span>${e(c.state)}</span>${updateTag(c)}</summary><div class="service-detail">${c.update?.status==='available'?`<div class="update-note">${icon('download')}<span>Available: ${imageIdentity(c,true)}.${c.dismissed?' Notification dismissed.':''}</span>${!c.dismissed?button('dismiss','Dismiss','','ghost small',`data-service="${e(c.id)}" data-server="${e(current().id)}"`):''}</div>`:''}${c.update?.error?`<div class="info-box"><p>Update check failed: ${e(c.update.error)}</p></div>`:''}<div class="details-grid">${c.update?.status==='unverified'?`<div><div class="detail-label">Checked image ${help('Checked image',c.update.reason||'Version ordering could not be verified.')}</div><div class="detail-value">${imageIdentity(c,true)}</div></div>`:''}<div><div class="detail-label">Running version</div><div class="detail-value">${imageIdentity(c)} <span class="muted">${c.version?'(image label)':'(tag · image ID)'}</span></div></div><div><div class="detail-label">Container</div><div class="detail-value mono">${e(c.container)}</div></div><div><div class="detail-label">Running image ID</div><div class="detail-value mono">${e(c.image_id)}</div></div><div><div class="detail-label">Health / restart policy</div><div class="detail-value">${e(c.health||'No health check')} · ${e(c.restart_policy||'none')}</div></div><div><div class="detail-label">Published ports</div><div class="detail-value mono">${c.ports.length?c.ports.map(e).join('<br>'):'None'}</div></div><div><div class="detail-label">Mounts</div><div class="detail-value mono">${c.mounts.length?c.mounts.map(m=>`${e(m.destination)} · ${e(m.type)} · ${m.rw?'read/write':'read-only'}`).join('<br>'):'None'}</div></div></div>${admin()?`<div class="detail-actions">${button('service-action','Pull image','download','small',`data-kind="pull" data-service="${e(c.id)}"`)}${c.project?button('service-action','Apply','play','small',`data-kind="up" data-service="${e(c.id)}"`)+button('service-action','Pull & Apply','download','small',`data-kind="pull_up" data-service="${e(c.id)}"`):''}${button('service-action','Start','play','small',`data-kind="start" data-service="${e(c.id)}" ${active?'disabled':''}`)}${button('service-action','Stop','stop','small',`data-kind="stop" data-service="${e(c.id)}" ${active?'':'disabled'}`)}${button('service-action','Restart','refresh','small',`data-kind="restart" data-service="${e(c.id)}"`)}</div>`:''}</div></details>`;
@@ -455,22 +464,65 @@ function dockerCommandText(commands){
 function dockerTargetVersion(c,action){
   if(!['pull','pull_up','up'].includes(action))return '<span class="muted">Unchanged</span>';
   if(c.update?.status==='pinned')return imageIdentity(c);
-  if(!['available','current','unverified'].includes(c.update?.status))return '<span class="muted">Unknown</span>';
+  if(!['available','current','older','unverified'].includes(c.update?.status))return '<span class="muted">Unknown</span>';
   const version=imageIdentity(c,true),available=c.update.status==='available';
-  return `<span class="${available?'available-version':''}">${version}</span>${action==='up'?'<small class="docker-version-source">Last checked</small>':''}`;
+  const source=c.update.error?'Last known · check failed':c.update.status==='older'?'Older target':'Last checked';
+  return `<span class="${available?'available-version':''}">${version}</span><small class="docker-version-source">${source}</small>`;
 }
 function dockerTargetTable(services,action){
-  const versionHelp='Last checked version for the configured image. Apply uses the locally downloaded image; pull first to download the checked update. Image tags may change after a check.';
+  const versionHelp='Last registry reading for the configured tag. Tags can change after a check. Apply follows the project’s Compose pull and build policy.';
   return `<div class="docker-target-heading">Containers <span class="tag">${services.length}</span></div><table class="docker-target-table" aria-label="Containers and image versions"><colgroup><col class="docker-container-column"><col class="docker-image-column"><col class="docker-version-column"><col class="docker-version-column"></colgroup><thead><tr><th scope="col">Local container</th><th scope="col">Image</th><th scope="col">Current version</th><th scope="col">To version ${help('To version',versionHelp)}</th></tr></thead><tbody>${services.map(c=>`<tr><th scope="row">${e(c.container)}</th><td class="mono">${e(c.image)}</td><td class="mono">${imageIdentity(c)}</td><td class="mono">${dockerTargetVersion(c,action)}</td></tr>`).join('')}</tbody></table>`;
 }
-async function preview(action,targets){
+async function preview(action,targets,refreshImages=true){
   const s=current(),selected=new Set(targets);
   const services=(s.services||[]).filter(c=>selected.has(c.id)||(c.project&&selected.has('group:'+c.project)));
   const plan=await api(`/servers/${s.id}/plan`,'POST',{action,targets});
-  const summary=action==='prune'?'<p class="docker-prune-scope">Entire Docker host: remove stopped containers and their writable data, unused networks, dangling images and unused build cache. This cannot be undone.</p>':dockerTargetTable(services,action);
+  if(current()?.id!==s.id)return;
+  const summary=action==='prune'?'<p class="docker-prune-scope">Entire Docker host: remove stopped containers and their writable data, unused networks, dangling images and unused build cache. This cannot be undone.</p>':'<div id="docker-preview-targets"></div><p id="docker-preview-status" class="hint" role="status"></p>';
   modal(`${actionLabel(action)} on ${e(s.name)}`,`${summary}<details class="docker-command-details"><summary>${icon('chevron','chevron')}<span>Commands</span><small>${count(plan.commands.length,'command')}</small></summary><pre class="code-block" aria-label="Docker commands"><code>${e(dockerCommandText(plan.commands))}</code></pre></details>${state.demo?'<p class="hint docker-demo-note">This operation is simulated in the demo.</p>':''}<div class="form-error" role="alert"></div><div class="form-actions">${button('close','Cancel','','ghost')}${button('execute',`Confirm ${action==='pull_up'?'pull & apply':action==='up'?'apply':action}`,'',['restart','stop','prune'].includes(action)?'danger':'primary',`data-server="${e(s.id)}"`)}</div>`,true);
   $('.modal').classList.add('docker-action-modal');
-  state.plan=plan;
+  state.plan={...plan,action,server:s.id,selected,ids:new Set(services.map(c=>c.id)),created:Date.now()};
+  refreshDockerPreview();
+  const now=Date.now()/1000;
+  if(refreshImages&&['pull','pull_up'].includes(action)&&services.some(c=>c.update?.status!=='pinned'&&now-(c.update?.last_attempt||c.update?.checked||0)>60)){
+    const row=$('#docker-preview-status');
+    updateText(row,'Checking configured image tags…');
+    try{await api(`/servers/${s.id}/check-updates`,'POST',{targets});await load();}
+    catch(err){if($('#docker-preview-status')===row)updateText(row,'Could not start image check. '+err.message);}
+  }
+}
+function refreshDockerPreview(){
+  const table=$('#docker-preview-targets'),plan=state.plan;
+  if(!table||!plan)return;
+  const s=state.data.servers.find(server=>server.id===plan.server);
+  const services=(s?.services||[]).filter(c=>plan.selected.has(c.id)||(c.project&&plan.selected.has('group:'+c.project)));
+  const status=$('#docker-preview-status');
+  if(plan.invalid||!s||services.length!==plan.ids.size||services.some(c=>!plan.ids.has(c.id))){
+    plan.invalid=true;
+    updateText(status,'The selected containers changed. Reopen the preview to confirm the current targets.');
+    $('[data-action=execute]',$('.docker-action-modal')).disabled=true;
+    return;
+  }
+  updateHTML(table,dockerTargetTable(services,plan.action));
+  const checking=state.data.jobs.some(j=>{
+    if(j.server_id!==s.id||j.action!=='check'||!['queued','running'].includes(j.status))return false;
+    const targets=jobTargets(j);
+    return !targets.length||targets.some(t=>plan.selected.has(t)||services.some(c=>c.id===t||'group:'+c.project===t));
+  });
+  updateText(status,checking?'Checking configured image tags…':'');
+}
+async function executePreview(){
+  const plan=state.plan, route=`/servers/${plan.server}`;
+  if(plan.invalid)throw Error('The selected containers changed. Reopen the preview.');
+  if(!plan.submitted&&Date.now()-plan.created>=240000){
+    if(current()?.id!==plan.server)throw Error('The selected server changed. Reopen the preview.');
+    await preview(plan.action,[...plan.selected],false);
+    toast('Preview renewed. Review the commands and confirm.');
+    return;
+  }
+  plan.submitted=true;
+  const r=await api(route+'/execute','POST',{token:plan.token});
+  state.lastJobs.set(r.id,'queued');closeOverlay();state.tab='activity';await load();await openJob(r.id);
 }
 async function userManagement(){const users=await api('/users');modal('Manage users',`<p>Administrators manage hosts and Docker. Users can view every server and dismiss their own notifications.</p><div>${users.map(u=>`<div class="user-row"><div class="avatar">${e(u.name.slice(0,2).toUpperCase())}</div><b>${e(u.name)}</b><span class="tag ${u.mfa_enabled?'green':''}">2FA ${u.mfa_enabled?'on':'off'}</span><span class="tag ${u.role==='admin'?'green':''}">${e(u.role)}</span>${u.id!==state.user.id?iconButton('remove-user','Remove '+u.name,'trash',`data-id="${e(u.id)}" data-name="${e(u.name)}"`):'<span class="tag">You</span>'}</div>`).join('')}</div><hr class="section-rule"><h3>Add a user</h3><form id="user-form"><div class="form-grid"><label>Username<input name="name" required maxlength="80" autocomplete="off"></label><label>Access level<select name="role"><option value="user">User · read only</option><option value="admin">Administrator</option></select></label><label class="full">Password<input name="password" type="password" minlength="12" required autocomplete="new-password" placeholder="At least 12 characters"></label></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">Add user</button></div></form>`);}
 function renderNotices(){
@@ -536,7 +588,7 @@ document.addEventListener('click',async event=>{
     else if(a==='prune')await preview('prune',[]);
     else if(a==='bulk')await preview(el.dataset.kind,[...state.selected]);
     else if(a==='service-action')await preview(el.dataset.kind,[el.dataset.service]);
-    else if(a==='execute'){const r=await api(`/servers/${el.dataset.server}/execute`,'POST',{token:state.plan.token});state.lastJobs.set(r.id,'queued');closeOverlay();state.tab='activity';await load();await openJob(r.id);}
+    else if(a==='execute')await executePreview();
     else if(a==='users')await userManagement();
     else if(a==='remove-user'){modal('Remove user',`<p>Remove <b>${e(el.dataset.name)}</b> and revoke their active sessions?</p><div class="form-error" role="alert"></div><div class="form-actions">${button('close','Cancel','','ghost')}${button('confirm-remove-user','Remove user','trash','danger',`data-id="${e(el.dataset.id)}"`)}</div>`);}
     else if(a==='confirm-remove-user'){await api('/users/'+el.dataset.id,'DELETE');await userManagement();toast('User removed');}

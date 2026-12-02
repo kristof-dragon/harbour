@@ -44,15 +44,15 @@ def manifest(version='2.1.0', architecture='arm64', digest=MANIFEST, config=CONF
 
 
 @pytest.mark.parametrize('running,checked,status', [
-    ('26.09.2', '26.09.2', 'current'),
-    ('1.0.20260223-r0-ls124', '1.0.20260223-r0-ls124', 'current'),
-    ('v2.1.5-ls230', 'v2.1.5-ls230', 'current'),
-    ('2.2.0', '2.1.0', 'current'),
+    ('26.09.2', '26.09.2', 'available'),
+    ('1.0.20260223-r0-ls124', '1.0.20260223-r0-ls124', 'available'),
+    ('v2.1.5-ls230', 'v2.1.5-ls230', 'available'),
+    ('2.2.0', '2.1.0', 'older'),
     ('2.0.0', '2.1.0', 'available'),
-    (None, '2.1.0', 'unverified'),
-    ('commit-abc', 'commit-def', 'unverified'),
+    (None, '2.1.0', 'available'),
+    ('commit-abc', 'commit-def', 'available'),
 ])
-def test_update_check_requires_a_newer_version(monkeypatch, running, checked, status):
+def test_update_check_compares_image_identity_and_describes_versions(monkeypatch, running, checked, status):
     service = demo.service('web', 'example/web:latest', version=running)
     service['platform'] = PLATFORM
     calls = []
@@ -124,7 +124,7 @@ def test_mixed_running_versions_share_one_registry_check(monkeypatch):
     assert len(calls) == 2
 
 
-def test_cached_same_version_notifications_clear_without_registry_calls(client, monkeypatch):
+def test_cached_digest_changes_count_without_registry_calls(client, monkeypatch):
     server = module.get_server('atlas')
     snapshot = json.loads(server['snapshot'])
     services = [demo.service(name, 'example/'+name+':latest', update=True, version='2.0.0')
@@ -136,12 +136,37 @@ def test_cached_same_version_notifications_clear_without_registry_calls(client, 
     monkeypatch.setattr(module.ssh, 'request', lambda *a, **kw: pytest.fail('No registry or SSH calls during dashboard reads'))
     for _ in range(2):
         current = next(s for s in client.get('/api/dashboard').json()['servers'] if s['id'] == 'atlas')
-        assert current['updates'] == 1
-        assert [s['update']['status'] for s in current['services']] == ['current', 'current', 'available', 'unverified']
+        assert current['updates'] == 3
+        assert [s['update']['status'] for s in current['services']] == ['available', 'older', 'available', 'available']
         assert [s['version'] for s in current['services']] == ['2.0.0'] * 4
     # The same policy controls the dismissal endpoint / notification counts.
-    assert client.post('/api/dismiss', json={'server_id': 'atlas', 'service_id': services[0]['id']}).status_code == 400
+    assert client.post('/api/dismiss', json={'server_id': 'atlas', 'service_id': services[1]['id']}).status_code == 400
     assert client.post('/api/dismiss', json={'server_id': 'atlas', 'service_id': services[2]['id']}).status_code == 200
+
+
+def test_manual_check_records_partial_results_and_next_success(client, monkeypatch):
+    before = module.get_server('atlas')
+    initial = json.loads(before['snapshot'])['services']
+    failure = True
+    def request(server, payload):
+        assert payload['operation'] == 'snapshot' and payload['updates']
+        services = copy.deepcopy(initial)
+        if failure:
+            services[0]['update'] = {'status':'unknown', 'error':'Registry unavailable', 'checked':99}
+        return {'services':services, 'docker':'29'}
+    monkeypatch.setattr(store, 'DEMO', False)
+    monkeypatch.setattr(module.ssh, 'request', request)
+    def check():
+        return wait_job(client, client.post('/api/servers/atlas/check-updates').json()['id'])
+    task = check()
+    assert task['status'] == 'failed' and initial[0]['container'] in task['output']
+    partial = module.get_server('atlas')
+    assert partial['update_checked'] == before['update_checked']
+    web = json.loads(partial['snapshot'])['services'][0]['update']
+    assert web['status'] == 'available' and web['error'] == 'Registry unavailable'
+    failure = False
+    assert check()['status'] == 'succeeded'
+    assert module.get_server('atlas')['update_checked'] > before['update_checked']
 
 
 @pytest.mark.parametrize('action,applied,ok', [('pull', False, True), ('pull_up', True, True), ('up', True, True), ('pull_up', False, False)])

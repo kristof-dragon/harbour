@@ -16,7 +16,7 @@ def service(name, image, project=None, update=False, state="running", version=No
         prefix, patch = version.rsplit('.', 1) if '.' in version else ('', version)
         available = (prefix + '.' if prefix else '') + str(int(patch) + 1)
     return {"id": identity, "name": name, "container": f"{project}-{name}-1" if project else name,
-            "project": project, "image": image, "image_id": "sha256:" + "a" * 64,
+            "project": project, "image": image, "image_id": "sha256:" + "a" * 64, "image_id_kind": "config",
             "version": version, "state": state, "health": "healthy" if state == "running" else None,
             "started": "2026-09-27T08:42:10Z", "ports": ["0.0.0.0:8080 → 80/tcp"] if name in {"web", "homepage"} else [],
             "restart_policy": "unless-stopped", "mounts": [{"destination": "/data", "type": "volume", "rw": True}],

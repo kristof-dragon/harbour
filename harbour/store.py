@@ -70,6 +70,30 @@ def cipher():
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest()))
 
 
+def image_dismissal_digest(service):
+    update = service.get('update') or {}
+    if service.get('image_manifest_digest') or service.get('image_id_kind') == 'manifest':
+        return update.get('manifest_digest') or update.get('digest')
+    return update.get('digest')
+
+
+def migrate_image_dismissals(con):
+    if con.execute("SELECT 1 FROM settings WHERE key='manifest_dismissals'").fetchone():
+        return
+    for server_id, snapshot in con.execute('SELECT id,snapshot FROM servers WHERE id IN (SELECT server_id FROM dismissals)'):
+        for s in json.loads(snapshot).get('services', []):
+            config = (s.get('update') or {}).get('digest')
+            manifest = image_dismissal_digest(s)
+            if not config or not manifest or config == manifest:
+                continue
+            key = s['project'] + '/' + s['name'] if s.get('project') else s['container']
+            args = (server_id, key, config)
+            con.execute('INSERT OR IGNORE INTO dismissals SELECT user_id,server_id,service_id,? FROM dismissals '
+                        'WHERE server_id=? AND service_id=? AND digest=?', (manifest, *args))
+            con.execute('DELETE FROM dismissals WHERE server_id=? AND service_id=? AND digest=?', args)
+    con.execute("INSERT INTO settings VALUES ('manifest_dismissals','true')")
+
+
 def initialize():
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(DATA, 0o700)
@@ -166,6 +190,7 @@ def initialize():
         if saved_mode and saved_mode[0] != mode:
             raise RuntimeError("This data directory belongs to " + saved_mode[0] + "; use a separate directory for " + mode + ".")
         con.execute("INSERT OR IGNORE INTO settings VALUES ('mode',?)", (mode,))
+        migrate_image_dismissals(con)
         con.execute("INSERT OR IGNORE INTO settings VALUES ('thresholds',?)", (json.dumps(DEFAULTS),))
         con.execute("INSERT OR IGNORE INTO settings VALUES ('security',?)", (json.dumps(SECURITY_DEFAULTS),))
         con.execute("INSERT OR IGNORE INTO settings VALUES ('monitoring',?)", (json.dumps(MONITORING_DEFAULTS),))

@@ -213,7 +213,7 @@ def test_available_version_uses_exact_manifest_and_never_pulls(monkeypatch):
         assert argv[1:4]==['buildx','imagetools','inspect']
         return json.dumps({'config':{'Labels':{'org.opencontainers.image.version':'2.1.0'}}})
     monkeypatch.setattr(remote_probe,'run',run)
-    service={'image':'registry.example:5000/team/service:latest','image_id':'sha256:'+'a'*64,'version':'2.0.0','platform':{'os':'linux','architecture':'arm64'}}
+    service={'image':'registry.example:5000/team/service:latest','image_id':'sha256:'+'a'*64,'image_id_kind':'config','version':'2.0.0','platform':{'os':'linux','architecture':'arm64'}}
     result=remote_probe.check_updates([service,copy.deepcopy(service)])
     assert result[0]['update']['version']=='2.1.0' and result[0]['version']=='2.0.0'
     assert result[1]['update']['status']=='available' and len(calls)==2
@@ -222,6 +222,6 @@ def test_available_version_uses_exact_manifest_and_never_pulls(monkeypatch):
         raise RuntimeError('Buildx unavailable')
     monkeypatch.setattr(remote_probe,'run',missing)
     result=remote_probe.check_updates([service])[0]
-    assert result['update']['status']=='unverified' and result['update']['version'] is None
+    assert result['update']['status']=='available' and result['update']['version'] is None
     raw[0]['OCIManifest']['annotations']={'org.opencontainers.image.version':'2.2.0'}
     assert remote_probe.check_updates([service])[0]['update']['version']=='2.2.0'

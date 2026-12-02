@@ -46,6 +46,7 @@ const server=http.createServer((req,res)=>{const file=path.join(process.cwd(),'h
  else if(url.pathname.endsWith('/history'))data=history;
  else if(url.pathname==='/api/servers/refresh-all'){refreshAll++;data={jobs:[],errors:[]};}
  else if(url.pathname.endsWith('/plan')){lastPlan=route.request().postDataJSON();data={token:'test-plan',commands:[]};}
+ else if(url.pathname.endsWith('/check-updates')){data={id:'version-check'};}
  else if(url.pathname==='/api/dismiss-all'){
   let dismissed=0;
   for(const s of dashboard.servers){if(url.searchParams.get('kind')==='warnings'){for(const w of s.warnings){if(!w.dismissed)dismissed++;w.dismissed=true;}}else{for(const c of s.services){if(c.update?.status==='available'&&!c.dismissed){dismissed++;c.dismissed=true;}}s.updates=0;}}
@@ -150,7 +151,15 @@ const server=http.createServer((req,res)=>{const file=path.join(process.cwd(),'h
  dashboard.servers[0].services.splice(1);c.project=null;job.target_names=['removed-container'];
  await page.evaluate(()=>load());await page.evaluate(()=>{state.tab='activity';renderMain();});
  assert.match(await page.locator('[data-key="job:task"] .status-icon').getAttribute('class'),/status-grey/);
- // Only confirmed newer versions get update badges and the Available version line.
+ // A preview opened before a check finishes sees the result without dispatching a pull.
+ c.project='stack';c.update={status:'unknown',error:'Previous check failed'};
+ await page.evaluate(()=>load());await page.evaluate(()=>preview('pull',['web']));
+ assert.match(await page.locator('#docker-preview-targets').textContent(),/Unknown/);
+ c.update={status:'available',version:'26.10.0',digest:'sha256:candidate',checked:now};
+ await page.evaluate(()=>load());
+ assert.match(await page.locator('#docker-preview-targets').textContent(),/26\.10\.0/);
+ await page.locator('.docker-action-modal [data-action=close]').first().click();
+ // Badge state and the available image line follow the registry result.
  c.project='stack';c.version='26.09.2';
  for(const [status,version,updates,label] of [['current','26.09.2',0,'Current'],['available','26.10.0',1,'Update'],['current','26.08.0',0,'Current'],['unverified',null,0,'Version unverified']]){
   c.update={status,version,digest:'sha256:candidate',reason:'Version comparison'};dashboard.servers[0].updates=updates;
