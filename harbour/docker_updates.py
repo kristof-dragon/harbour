@@ -37,31 +37,70 @@ def preserve_update_checks(services, previous):
             service['update'] = remote_probe.classify_update(service, {**update, 'version': service.get('version')})
 
 
-def merge_inventory(snapshot, services, updates, targets, now):
+def _is_rate_limited(update):
+    if update.get('rate_limited'):
+        return True
+    text = str(update.get('error') or update.get('reason') or '').lower()
+    return any(token in text for token in ('toomanyrequests', 'too many requests', 'pull rate limit', 'rate limit'))
+
+
+def _is_permanent_error(update):
+    if update.get('deferred') or _is_rate_limited(update):
+        return False
+    text = str(update.get('error') or update.get('reason') or '').lower()
+    return any(token in text for token in (
+        'requested access to the resource is denied',
+        'unauthorized: authentication required',
+        'manifest unknown',
+        'name unknown',
+        'no such manifest',
+        'not found',
+    ))
+
+
+def _failed_update(service):
+    update = service.get('update') or {}
+    return bool(update.get('error') or update.get('status') in {'unknown', 'unverified', 'unchecked'})
+
+
+def merge_inventory(snapshot, services, updates, targets, now, check_hours=6):
     scanned = [s for s in services if s['update']['status'] != 'unchecked']
     examined = set(snapshot.get('update_examined', []))
     incomplete = any(s['update'].get('deferred') for s in scanned)
-    if updates and not targets and incomplete:
-        examined.update(s['id'] for s in scanned if not s['update'].get('deferred'))
+    succeeded = {s['id'] for s in scanned if not s['update'].get('deferred') and not _failed_update(s)}
     preserve_update_checks(services, snapshot.get('services', []))
-    # A Docker container ID identifies one immutable image and platform. New
-    # containers are scanned even if another replica or architecture was checked.
-    if updates and not targets and not incomplete:
-        snapshot.pop('update_examined', None)
-    elif examined:
-        snapshot['update_examined'] = [s['id'] for s in services if s['id'] in examined and s['update']['status'] != 'unchecked']
     requested = set(targets)
     checked = [s for s in services if not requested or s['id'] in requested or
                (s.get('project') and 'group:' + s['project'] in requested)]
+    failed_services = [s for s in checked if updates and _failed_update(s)]
     failures = [f"{s['container']}: {s['update'].get('error') or s['update'].get('reason') or 'Image not checked'}"
-                for s in checked if updates and (s['update'].get('error') or s['update']['status'] in {'unknown', 'unverified', 'unchecked'})]
+                for s in failed_services]
     if targets:
         observed = {s['id'] for s in services} | {'group:'+s['project'] for s in services if s.get('project')}
         failures.extend(f'{target}: Target changed before the check.' for target in targets if target not in observed)
     if updates and not targets:
-        if failures:
-            snapshot['update_retry_after'] = now + 900
-        else:
+        if not failures:
+            snapshot.pop('update_examined', None)
             snapshot.pop('update_retry_after', None)
+        else:
+            rate_limited = any(_is_rate_limited(s['update']) for s in failed_services)
+            has_retryable = incomplete or rate_limited or any(not _is_permanent_error(s['update']) for s in failed_services)
+            if has_retryable:
+                # Retain already-succeeded containers so scheduled retries only re-check
+                # failed/deferred images instead of re-scanning the entire host.
+                examined.update(succeeded)
+                if examined:
+                    snapshot['update_examined'] = [s['id'] for s in services if s['id'] in examined and s['update']['status'] != 'unchecked']
+                else:
+                    snapshot.pop('update_examined', None)
+                backoff = max(3600, min(check_hours * 3600, 7200)) if rate_limited else 900
+                snapshot['update_retry_after'] = now + backoff
+            else:
+                # Only permanent auth/not-found errors remain; wait for the normal schedule
+                # instead of hammering registries every 15 minutes.
+                snapshot.pop('update_examined', None)
+                snapshot['update_retry_after'] = now + max(3600, check_hours * 3600)
+    elif examined:
+        snapshot['update_examined'] = [s['id'] for s in services if s['id'] in examined and s['update']['status'] != 'unchecked']
     snapshot['services'] = services
     return failures

@@ -281,8 +281,18 @@ def summary(server):
 
 
 def compact():
-    store.execute('DELETE FROM host_login_events WHERE collected_at<?', (time.time() - 90*86400,))
-    store.execute('DELETE FROM host_login_sessions WHERE collected_at<?', (time.time() - 90*86400,))
+    cutoff = time.time() - 90 * 86400
+    for table in ('host_login_events', 'host_login_sessions'):
+        while True:
+            with store.db() as con:
+                con.execute('BEGIN IMMEDIATE')
+                deleted = con.execute(
+                    f'DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE collected_at<? LIMIT 2000)',
+                    (cutoff,),
+                ).rowcount
+            if deleted < 2000:
+                break
+            time.sleep(0.01)
     from . import bridge
     bridge.compact()
 

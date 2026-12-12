@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shlex
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -77,7 +78,7 @@ def refresh_server(id_, updates=False):
     return refresh_inventory(id_, updates)
 
 
-def refresh_inventory(id_, updates=False, targets=()):
+def refresh_inventory(id_, updates=False, targets=(), resume_examined=True):
     """Merge Docker inventory without overwriting independently sampled resources."""
     server = get_server(id_)
     try:
@@ -90,12 +91,23 @@ def refresh_inventory(id_, updates=False, targets=()):
                 for service in result.get('services', []):
                     service['update']['checked'] = time.time()
         else:
+            snapshot_before = json.loads(server['snapshot'] or '{}')
             payload = {'operation': 'snapshot', 'updates': updates, 'server_type': server['server_type'], 'resources': False}
             if targets:
                 payload['update_targets'] = targets
-            elif updates and (examined := json.loads(server['snapshot']).get('update_examined')):
+            elif updates and resume_examined and (examined := snapshot_before.get('update_examined')):
                 payload['examined_containers'] = examined
+            if updates:
+                known = {}
+                for svc in snapshot_before.get('services', []):
+                    upd = svc.get('update') or {}
+                    if upd.get('index_digest') and upd.get('status') in {'available', 'current', 'older'} and not upd.get('error'):
+                        key = json.dumps([svc.get('image'), svc.get('platform')], sort_keys=True)
+                        known[key] = {k: upd[k] for k in ('digest', 'manifest_digest', 'index_digest', 'version', 'platform_verified') if k in upd}
+                if known:
+                    payload['known_updates'] = known
             result = ssh.request(server, payload)
+        check_hours = history.policy()['update_check_hours']
         with store.db() as con:
             con.execute('BEGIN IMMEDIATE')
             row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
@@ -104,7 +116,7 @@ def refresh_inventory(id_, updates=False, targets=()):
             now = time.time()
             snapshot = json.loads(row['snapshot'])
             services = result.get('services', [])
-            failures = merge_inventory(snapshot, services, updates, targets, now)
+            failures = merge_inventory(snapshot, services, updates, targets, now, check_hours=check_hours)
             snapshot['docker'] = result.get('docker')
             if snapshot.get('metrics'):
                 snapshot['metrics']['docker'] = result.get('docker')
@@ -115,18 +127,26 @@ def refresh_inventory(id_, updates=False, targets=()):
         if updates and not targets:
             with scheduler_guard:
                 update_attempts[id_] = now
+    except sqlite3.OperationalError as exc:
+        import logging
+        logging.warning('Local database busy during Docker inventory update for server %s: %s', id_, exc)
+        raise
     except Exception as exc:
         # A Docker/registry failure must not mark a responding host down or insert
         # a missing resource sample while its dedicated worker is healthy.
         now = time.time()
-        with store.db() as con:
-            con.execute('BEGIN IMMEDIATE')
-            row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
-            if row and connection_signature(dict(row)) == connection_signature(server):
-                snapshot = json.loads(row['snapshot'])
-                snapshot['docker_error'] = str(exc)[:1000]
-                con.execute('UPDATE servers SET snapshot=?,inventory_attempt=? WHERE id=?', (json.dumps(snapshot), now, id_))
-                warning_events.observe_inventory(con, dict(row), snapshot, now, snapshot['docker_error'])
+        try:
+            with store.db() as con:
+                con.execute('BEGIN IMMEDIATE')
+                row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
+                if row and connection_signature(dict(row)) == connection_signature(server):
+                    snapshot = json.loads(row['snapshot'])
+                    snapshot['docker_error'] = str(exc)[:1000]
+                    con.execute('UPDATE servers SET snapshot=?,inventory_attempt=? WHERE id=?', (json.dumps(snapshot), now, id_))
+                    warning_events.observe_inventory(con, dict(row), snapshot, now, snapshot['docker_error'])
+        except sqlite3.OperationalError as db_exc:
+            import logging
+            logging.warning('Local database busy recording Docker error for server %s: %s', id_, db_exc)
         if updates and not targets:
             with scheduler_guard:
                 update_attempts[id_] = now
@@ -177,7 +197,8 @@ def poll_one(server, details_only=False):
             return
         updates = not details_only and update_check_due(latest, started)
         with queue_guard:
-            active_server_polls[id_] = 'check' if updates else 'Docker inventory refresh'
+            active_server_polls[id_] = {'action': 'check' if updates else 'inventory',
+                                        'started': started, 'server_name': latest['name']}
         if updates:
             with scheduler_guard:
                 update_attempts[id_] = started
@@ -192,10 +213,15 @@ def poll_one(server, details_only=False):
             with scheduler_guard:
                 update_attempts[id_] = now
         # Ensure inventory_attempt advances even when refresh_inventory is mocked or returns early.
-        with store.db() as con:
-            row = con.execute('SELECT inventory_attempt FROM servers WHERE id=?', (id_,)).fetchone()
-            if row and row['inventory_attempt'] == before_attempt:
-                con.execute('UPDATE servers SET inventory_attempt=? WHERE id=?', (now, id_))
+        try:
+            with store.db() as con:
+                con.execute('BEGIN IMMEDIATE')
+                row = con.execute('SELECT inventory_attempt FROM servers WHERE id=?', (id_,)).fetchone()
+                if row and row['inventory_attempt'] == before_attempt:
+                    con.execute('UPDATE servers SET inventory_attempt=? WHERE id=?', (now, id_))
+        except sqlite3.OperationalError as exc:
+            import logging
+            logging.warning('Local database busy recording inventory attempt for server %s: %s', id_, exc)
 
 
 def poll_resources(server, lock, cancel=None, background=False, raise_errors=False, release_lock=True):
@@ -287,17 +313,27 @@ def poll_resources(server, lock, cancel=None, background=False, raise_errors=Fal
             logging.exception('Login history persistence failed for server %s; batch will be retried', id_)
     except ssh.Cancelled:
         pass
+    except sqlite3.OperationalError as exc:
+        # Local database lock contention is not a remote server outage.
+        import logging
+        logging.warning('Local database busy during resource poll for server %s: %s', id_, exc)
+        if raise_errors:
+            raise
     except Exception as exc:
         status, latency = getattr(exc, 'status', 'unknown'), getattr(exc, 'latency_ms', None)
-        with store.db() as con:
-            con.execute('BEGIN IMMEDIATE')
-            row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
-            if not valid(row):
-                return
-            con.execute('UPDATE servers SET error=?,connection_status=?,latency_ms=? WHERE id=?', (str(exc)[:1000], status, latency, id_))
-            history.record(id_, latency_ms=latency, up=status == 'up', connection=con)
-            warning_events.observe_connection(con, dict(row), time.time(), str(exc)[:1000])
-        observe_notifications(id_, successful=False)
+        try:
+            with store.db() as con:
+                con.execute('BEGIN IMMEDIATE')
+                row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
+                if not valid(row):
+                    return
+                con.execute('UPDATE servers SET error=?,connection_status=?,latency_ms=? WHERE id=?', (str(exc)[:1000], status, latency, id_))
+                history.record(id_, latency_ms=latency, up=status == 'up', connection=con)
+                warning_events.observe_connection(con, dict(row), time.time(), str(exc)[:1000])
+            observe_notifications(id_, successful=False)
+        except sqlite3.OperationalError as db_exc:
+            import logging
+            logging.warning('Local database busy recording connection error for server %s: %s', id_, db_exc)
         if raise_errors:
             raise
     finally:
@@ -696,8 +732,19 @@ def dashboard(user=Depends(authenticated)):
         job['progress'] = json.loads(job['progress'])
         job['target_names'] = stored_target_names(job)
         queue_details(job, pending.get(job['server_id'], []))
+    with queue_guard:
+        background_tasks = [
+            {'id': 'bg:' + sid, 'server_id': sid, 'server_name': info['server_name'],
+             'actor': 'Scheduled', 'action': info['action'], 'status': 'running',
+             'created': info['started'], 'finished': None, 'background': True,
+             'target_names': ['All container images' if info['action'] == 'check' else 'Docker container inventory'],
+             'progress': {'label': 'Checking configured image tags' if info['action'] == 'check' else 'Refreshing container inventory',
+                          'started': info['started'], 'phase': 'executing'}}
+            for sid, info in active_server_polls.items()
+        ]
     return {"servers": [public_server(s, user) for s in store.rows("SELECT * FROM servers ORDER BY sort_order,rowid")], 'warning_events': warning_events.summary(user['id']),
-            "thresholds": {**store.DEFAULTS, **json.loads(store.one("SELECT value FROM settings WHERE key='thresholds'")["value"])}, "jobs": jobs, "bridge_enabled": bridge.enabled()}
+            "thresholds": {**store.DEFAULTS, **json.loads(store.one("SELECT value FROM settings WHERE key='thresholds'")["value"])},
+            "jobs": jobs, "background_tasks": background_tasks, "bridge_enabled": bridge.enabled()}
 
 
 class Thresholds(Input):
@@ -1396,7 +1443,8 @@ def queue_details(job, pending=None):
         running = next((item for item in pending if item['status'] == 'running'), None)
         with queue_guard:
             active_poll = active_server_polls.get(job['server_id'])
-        job['waiting_for'] = running['action'] if running else (active_poll or 'server availability')
+        poll_wait = ('check' if active_poll['action'] == 'check' else 'Docker inventory refresh') if active_poll else None
+        job['waiting_for'] = running['action'] if running else (poll_wait or 'server availability')
     return job
 
 
@@ -1445,7 +1493,7 @@ def work_job(server, action, targets, commands, job_id):
         output = ""
         status = "succeeded"
         if action in {"refresh", "check"}:
-            failures = refresh_inventory(server['id'], True, targets) if action == 'check' else refresh_server(server['id'])
+            failures = refresh_inventory(server['id'], True, targets, resume_examined=False) if action == 'check' else refresh_server(server['id'])
             if failures:
                 status = 'failed'
                 output = 'Image check incomplete. Successful image results were saved.\n' + '\n'.join(failures)

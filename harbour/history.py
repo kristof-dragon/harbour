@@ -142,24 +142,49 @@ def compact(now=None, limit=12000):
     try:
         now = time.time() if now is None else now
         p = policy()
-        with store.db() as con:
-            con.execute("DELETE FROM resource_history WHERE bucket + resolution <= ?", (now-p["retention_days"]*86400,))
+        cutoff = now - p["retention_days"] * 86400
+        # Delete expired rows in small indexed transactions so live polling is never blocked.
+        while True:
+            with store.db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                deleted = con.execute(
+                    "DELETE FROM resource_history WHERE rowid IN ("
+                    "SELECT rowid FROM resource_history WHERE bucket <= ? AND bucket + resolution <= ? LIMIT 1000)",
+                    (cutoff, cutoff),
+                ).rowcount
+            if deleted < 1000:
+                break
+            time.sleep(0.01)
+        batch_size = min(500, max(1, limit))
         for age_days, minutes in ((28, p["older_minutes"]), (14, p["weeks3_4_minutes"]), (7, p["week2_minutes"])):
             resolution = minutes * 60
             # Process only complete target buckets beyond this tier's age boundary.
-            boundary = int((now-age_days*86400)//resolution*resolution)
-            with store.db() as con:
-                con.execute("BEGIN IMMEDIATE")
-                rows = con.execute("SELECT * FROM resource_history WHERE bucket+resolution<=? AND resolution<? ORDER BY bucket LIMIT ?",
-                                   (boundary, resolution, limit)).fetchall()
-                grouped = {}
-                for row in rows:
-                    key = (row["server_id"], int(row["bucket"]//resolution*resolution))
-                    grouped[key] = merge(grouped.get(key, empty()), json.loads(row["payload"]))
-                for (server_id, bucket), payload in grouped.items():
-                    put(con, server_id, bucket, resolution, payload)
-                con.executemany("DELETE FROM resource_history WHERE server_id=? AND bucket=? AND resolution=?",
-                                [(r["server_id"], r["bucket"], r["resolution"]) for r in rows])
+            boundary = int((now - age_days * 86400) // resolution * resolution)
+            remaining = limit
+            while remaining > 0:
+                chunk = min(batch_size, remaining)
+                with store.db() as con:
+                    con.execute("BEGIN IMMEDIATE")
+                    rows = con.execute(
+                        "SELECT * FROM resource_history WHERE bucket <= ? AND bucket + resolution <= ? AND resolution < ? ORDER BY bucket LIMIT ?",
+                        (boundary, boundary, resolution, chunk),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    grouped = {}
+                    for row in rows:
+                        key = (row["server_id"], int(row["bucket"] // resolution * resolution))
+                        grouped[key] = merge(grouped.get(key, empty()), json.loads(row["payload"]))
+                    for (server_id, bucket), payload in grouped.items():
+                        put(con, server_id, bucket, resolution, payload)
+                    con.executemany(
+                        "DELETE FROM resource_history WHERE server_id=? AND bucket=? AND resolution=?",
+                        [(r["server_id"], r["bucket"], r["resolution"]) for r in rows],
+                    )
+                remaining -= len(rows)
+                if len(rows) < chunk:
+                    break
+                time.sleep(0.01)
         with store.db() as con:
             con.execute("PRAGMA wal_checkpoint(PASSIVE)")
     finally:

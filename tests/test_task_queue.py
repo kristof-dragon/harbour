@@ -246,3 +246,35 @@ def test_dashboard_keeps_all_pending_jobs_beyond_recent_activity_limit(client):
     assert len(jobs)==60
     assert next(j for j in jobs if j['id']=='pending-0')['queue_position']==1
     assert next(j for j in jobs if j['id']=='pending-59')['queue_position']==60
+
+
+def test_dashboard_reports_active_background_tasks_and_sqlite_lock_does_not_mark_server_down(client,monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(store, 'DEMO', False)
+    store.execute('UPDATE servers SET update_checked=?,inventory_attempt=?', (time.time(), time.time()))
+    store.execute("UPDATE servers SET update_checked=0 WHERE id='atlas'")
+    started = threading.Event(); release = threading.Event()
+    def request(server, payload, on_event=None, **kwargs):
+        started.set(); assert release.wait(5)
+        return {'services': json.loads(server['snapshot'])['services'], 'docker': '29'}
+    monkeypatch.setattr(ssh, 'request', request)
+    module.poll_due()
+    assert started.wait(2)
+    try:
+        bg = client.get('/api/dashboard').json()['background_tasks']
+        assert len(bg) == 1 and bg[0]['server_id'] == 'atlas' and bg[0]['action'] == 'check' and bg[0]['status'] == 'running'
+    finally:
+        release.set()
+    deadline = time.monotonic() + 2
+    while module.server_lock('atlas').locked() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert client.get('/api/dashboard').json()['background_tasks'] == []
+    # A local SQLite busy error during poll_resources must not create a remote connection outage warning.
+    before = module.get_server('luna')
+    with monkeypatch.context() as m:
+        m.setattr(store, 'db', lambda: (_ for _ in ()).throw(sqlite3.OperationalError('database is locked')))
+        lock = module.resource_lock('luna'); lock.acquire()
+        module.poll_resources(before, lock, background=True)
+        assert not lock.locked()
+    after = module.get_server('luna')
+    assert after['error'] is None and after['connection_status'] == 'up'

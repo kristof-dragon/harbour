@@ -23,8 +23,10 @@ MONITORING_DEFAULTS = {"poll_seconds": 60, "update_check_hours": 6, "retention_d
 
 @contextmanager
 def db():
-    con = sqlite3.connect(DATA / "harbour.db", timeout=15)
+    con = sqlite3.connect(DATA / "harbour.db", timeout=30)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA foreign_keys=ON")
     try:
         yield con

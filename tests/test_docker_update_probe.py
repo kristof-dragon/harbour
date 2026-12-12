@@ -214,3 +214,103 @@ def test_legacy_dismissal_moves_to_the_checked_platform_manifest():
     assert db.execute('SELECT digest FROM dismissals').fetchall() == [(store.image_dismissal_digest(service),)]
     service['update']['manifest_digest'] = digest('f')
     assert db.execute('SELECT 1 FROM dismissals WHERE digest=?', (store.image_dismissal_digest(service),)).fetchone() is None
+
+
+def test_local_image_skips_registry_calls_and_is_not_a_failure(monkeypatch):
+    c_local = {'Id': 'loc', 'Name': '/harbour-harbour-1', 'Image': digest('a'),
+               'Config': {'Image': 'harbour-harbour', 'Labels': {}}, 'NetworkSettings': {},
+               'State': {'Status': 'running'}, 'HostConfig': {}}
+    c_remote = {'Id': 'rem', 'Name': '/nextcloud-app-1', 'Image': digest('b'),
+                'Config': {'Image': 'nextcloud', 'Labels': {}}, 'NetworkSettings': {},
+                'State': {'Status': 'running'}, 'HostConfig': {}}
+    def run(argv, **kw):
+        if argv[1] == 'ps':
+            return 'loc\nrem'
+        if argv[1] == 'inspect':
+            return json.dumps([c_local, c_remote])
+        if argv[3] == digest('a'):
+            return json.dumps([{'Id': digest('a'), 'Os': 'linux', 'Architecture': 'arm64', 'RepoDigests': []}])
+        return json.dumps([{'Id': digest('b'), 'Os': 'linux', 'Architecture': 'arm64',
+                            'RepoDigests': ['nextcloud@' + digest('e')]}])
+    monkeypatch.setattr(probe, 'run', run)
+    services = probe.inventory()
+    local_svc = next(s for s in services if s['id'] == 'loc')
+    remote_svc = next(s for s in services if s['id'] == 'rem')
+    assert local_svc['local_image'] is True and local_svc['repo_digests'] == []
+    assert remote_svc['local_image'] is False and remote_svc['repo_digests'] == [digest('e')]
+    monkeypatch.setattr(probe, 'run', lambda *a, **kw: pytest.fail('Local image must not run manifest inspect'))
+    monkeypatch.setattr(probe, 'registry_head_digest', lambda *a, **kw: pytest.fail('Local image must not query registry'))
+    probe.check_updates([local_svc])
+    assert local_svc['update']['status'] == 'local'
+    snapshot = {'services': [], 'update_retry_after': 999}
+    assert docker_updates.merge_inventory(snapshot, [local_svc], True, [], 100) == []
+    assert 'update_retry_after' not in snapshot
+
+
+def test_head_check_skips_manifest_get_for_unchanged_and_cached_updates(monkeypatch):
+    svc = checked_service('web')
+    svc.update(image='nextcloud', repo_digests=[digest('d')], update={'status': 'unchecked'})
+    # Fast-path 1: HEAD digest matches local repo_digests -> 0 manifest GET calls.
+    monkeypatch.setattr(probe, 'registry_head_digest', lambda image, timeout=15: ('ok', digest('d')))
+    monkeypatch.setattr(probe, 'run', lambda *a, **kw: pytest.fail('Unchanged image must not call manifest GET'))
+    probe.check_updates([svc])
+    assert svc['update']['status'] == 'current' and svc['update']['index_digest'] == digest('d')
+    # New remote tag digest -> 1 manifest GET, saves index_digest.
+    manifest_calls = []
+    def run(argv, **kw):
+        manifest_calls.append(argv)
+        if argv[1] == 'manifest':
+            return json.dumps([manifest()])
+        return json.dumps({'config': {'Labels': {'org.opencontainers.image.version': '2.1.0'}}})
+    monkeypatch.setattr(probe, 'registry_head_digest', lambda image, timeout=15: ('ok', digest('f')))
+    monkeypatch.setattr(probe, 'run', run)
+    probe.check_updates([svc])
+    assert svc['update']['status'] == 'available' and svc['update']['index_digest'] == digest('f')
+    assert len(manifest_calls) == 2
+    # Fast-path 2: Next check sees same HEAD digest -> reuses known_updates with 0 manifest GET calls.
+    known_key = json.dumps([svc['image'], svc['platform']], sort_keys=True)
+    known = {known_key: {k: svc['update'][k] for k in ('digest', 'manifest_digest', 'index_digest', 'version', 'platform_verified')}}
+    svc['update'] = {'status': 'unchecked'}
+    monkeypatch.setattr(probe, 'run', lambda *a, **kw: pytest.fail('Cached unchanged update must not call manifest GET'))
+    probe.check_updates([svc], known_updates=known)
+    assert svc['update']['status'] == 'available' and svc['update']['version'] == '2.1.0'
+
+
+def test_rate_limit_short_circuits_same_registry_and_backs_off_longer(monkeypatch):
+    hub1 = checked_service('nextcloud')
+    hub1.update(image='nextcloud:latest', repo_digests=[digest('d')], update={'status': 'unchecked'})
+    hub2 = checked_service('mariadb')
+    hub2.update(image='mariadb:10.6', repo_digests=[digest('e')], update={'status': 'unchecked'})
+    ghcr = checked_service('hass')
+    ghcr.update(image='ghcr.io/home-assistant/home-assistant:stable', repo_digests=[digest('f')], update={'status': 'unchecked'})
+    head_calls = []
+    def head(image, timeout=15):
+        head_calls.append(image)
+        if image.startswith('ghcr.io/'):
+            return 'ok', digest('f')
+        return 'rate_limited', 'toomanyrequests: Registry pull rate limit reached.'
+    monkeypatch.setattr(probe, 'registry_head_digest', head)
+    monkeypatch.setattr(probe, 'run', lambda *a, **kw: pytest.fail('Rate-limited registry must not call manifest GET'))
+    probe.check_updates([hub1, hub2, ghcr])
+    # Second Docker Hub image was short-circuited without hitting the registry again; ghcr.io still checked.
+    assert head_calls == ['nextcloud:latest', 'ghcr.io/home-assistant/home-assistant:stable']
+    assert hub1['update']['status'] == 'unknown' and hub1['update'].get('rate_limited') is True
+    assert hub2['update']['status'] == 'unknown' and hub2['update'].get('rate_limited') is True
+    assert ghcr['update']['status'] == 'current'
+    snapshot = {'services': []}
+    failures = docker_updates.merge_inventory(snapshot, [hub1, hub2, ghcr], True, [], 1000, check_hours=6)
+    assert len(failures) == 2
+    assert snapshot['update_retry_after'] >= 4600  # At least 1 hour backoff, not 15 minutes.
+    assert snapshot['update_examined'] == ['hass']
+
+
+def test_permanent_registry_auth_failure_waits_for_normal_schedule_not_15m_retry():
+    denied = checked_service('private')
+    denied['update'] = {'status': 'unknown', 'error': 'errors:\ndenied: requested access to the resource is denied\nunauthorized: authentication required', 'checked': 100}
+    ok = checked_service('web')
+    ok['update'] = {'status': 'current', 'digest': digest('a'), 'checked': 100}
+    snapshot = {'services': []}
+    failures = docker_updates.merge_inventory(snapshot, [denied, ok], True, [], 1000, check_hours=6)
+    assert len(failures) == 1
+    assert snapshot['update_retry_after'] == 1000 + 6 * 3600
+    assert 'update_examined' not in snapshot

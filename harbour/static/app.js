@@ -36,7 +36,7 @@ const paths = {
  terminal:'m4 5 6 6-6 6M12 19h8', globe:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20M2 12h20M12 2a20 20 0 0 1 0 20 20 20 0 0 1 0-20'
 };
 const icon = (name, cls='') => `<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.box}"/></svg>`;
-const state = {user:null, data:null, server:localStorage.getItem('harbour-server'), tab:'containers', open:new Set(), selected:new Set(), search:'', serviceFilters:{status:'all',updates:'all'}, notices:null, modal:null, mobile:false, lastJobs:new Map(), key:null, keyMode:'generate', demo:false, version:'', menuOpen:localStorage.getItem('harbour-menu-open')==='true', filtersOpen:localStorage.getItem('harbour-filters-open')!=='false', filters:{warnings:'all',status:'all',updates:'all'}, authMessage:'', securityTab:'policy', logOffset:0, totpSetup:null};
+const state = {user:null, data:null, server:localStorage.getItem('harbour-server'), tab:'containers', open:new Set(), selected:new Set(), search:'', serviceFilters:{status:'all',updates:'all'}, notices:null, tasks:null, modal:null, mobile:false, lastJobs:new Map(), key:null, keyMode:'generate', demo:false, version:'', menuOpen:localStorage.getItem('harbour-menu-open')==='true', filtersOpen:localStorage.getItem('harbour-filters-open')!=='false', filters:{warnings:'all',status:'all',updates:'all'}, authMessage:'', securityTab:'policy', logOffset:0, totpSetup:null};
 document.documentElement.dataset.density = ['compact','normal','comfortable'].includes(localStorage.getItem('harbour-density')) ? localStorage.getItem('harbour-density') : 'normal';
 const storedTheme = localStorage.getItem('harbour-theme');
 const systemTheme=matchMedia('(prefers-color-scheme:dark)');
@@ -63,7 +63,7 @@ const cardDisk = s => cardDisks(s).reduce((a,b)=>!a||b.percent>a.percent?b:a,nul
 const percent = n => Number(n || 0).toFixed(1);
 const age = n => {if (!n) return 'Not yet checked'; const s=Math.max(0,Date.now()/1000-n); return s<60?'Just now':s<3600?Math.floor(s/60)+'m ago':s<86400?Math.floor(s/3600)+'h ago':Math.floor(s/86400)+'d ago';};
 const count = (n, singular, plural=singular+'s') => `${n} ${n === 1 ? singular : plural}`;
-const actionLabel = a => ({start:'Start',stop:'Stop',prune:'Docker system prune',pull_up:'Pull & Apply',pull:'Pull images',up:'Apply with Compose',restart:'Restart',refresh:'Refresh readings',check:'Check updates'}[a] || a);
+const actionLabel = a => ({start:'Start',stop:'Stop',prune:'Docker system prune',pull_up:'Pull & Apply',pull:'Pull images',up:'Apply with Compose',restart:'Restart',refresh:'Refresh readings',check:'Check updates',inventory:'Docker inventory'}[a] || a);
 const button = (action,label,ico='',cls='',attrs='') => `<button type="button" data-action="${action}" class="${cls}" ${attrs}>${ico?icon(ico):''}${label}</button>`;
 const iconButton = (action,label,ico,attrs='') => button(action,'',ico,'ghost icon-button',`aria-label="${e(label)}" title="${e(label)}" ${attrs}`);
 function help(label,text){return button('help','','info','help-button',`aria-label="${e(label)} help" data-help="${e(text)}"`);}
@@ -89,6 +89,7 @@ async function load(initial=false){
       if(state.tab==='logins'&&server)loadLogins(server);
       if(state.tab==='calls'&&server?.server_type==='openwrt')refreshCallTests(server);
       if(state.notices&&state.data.warning_events)renderNotices();
+      if(state.tasks)renderTasks();
       return;
     }
     state.data=next;
@@ -102,6 +103,7 @@ async function load(initial=false){
     if(initial || !$('#shell'))renderShell(); else {renderSidebar();renderTop();renderMain();}
     refreshDockerPreview();
     if(state.notices)renderNotices();
+    if(state.tasks)renderTasks();
   } catch(err){if(initial)toast(err.message,true);else if($('#connection-status'))$('#connection-status').textContent='Dashboard connection lost · retrying';}
 }
 
@@ -109,7 +111,7 @@ function renderLogin(){
   if(typeof bridgeStream!=='undefined'){bridgeStream?.close();bridgeStream=null;}
   document.dispatchEvent(new Event('harbour:overlay-close'));
   state.mobile=false;document.body.classList.remove('mobile-panel-open');
-  state.modal=null;state.notices=null;$('#overlay').innerHTML='';
+  state.modal=null;state.notices=null;state.tasks=null;$('#overlay').innerHTML='';
   $('#app').innerHTML=`<main class="login-page"><section class="login-identity"><div class="brand"><img src="/static/favicon.svg" alt="">Harbour</div><div class="login-copy"><h1>A home for<br>your <span>servers.</span></h1><p>Keep an eye on your infrastructure.<br>Give every container a little attention.</p><div class="login-features"><span>${icon('activity')}Live monitoring</span><span>${icon('layers')}Compose aware</span><span>${icon('shield')}Secure access</span></div></div><div class="login-bottom">Your infrastructure. Your control.</div></section><section class="login-form-wrap"><form class="login-form" id="login-form"><h2>Welcome aboard</h2><p>Sign in to your server workspace.</p>${state.authMessage?`<p class="auth-message" role="status">${e(state.authMessage)}</p>`:''}<label>Username<input name="name" autocomplete="username" required autofocus></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><label>Authenticator or recovery code <small class="muted">if enabled</small><input name="code" autocomplete="one-time-code" maxlength="80" placeholder="6-digit code or recovery code"></label><div class="form-error" role="alert"></div><button class="primary" type="submit">Sign in ${icon('shield')}</button>${state.demo?`<div class="demo-entry"><p class="muted">Take a look around with sample servers. All actions are simulated.</p>${button('demo-login','Explore the demo','play')}</div>`:''}</form></section></main>`;
 }
 function renderShell(){
@@ -136,8 +138,11 @@ function filteredServers(){
   const f=state.filters;
   return state.data.servers.filter(s=>(f.warnings==='all'||Boolean(activeWarnings(s).length)===(f.warnings==='with'))&&(f.updates==='all'||Boolean(s.updates)===(f.updates==='with'))&&(f.status==='all'||connectionState(s)===f.status));
 }
+function allTasks(){
+  return [...(state.data?.background_tasks||[]),...(state.data?.jobs||[])];
+}
 function serverTaskBadge(server){
-  const jobs=state.data.jobs.filter(j=>j.server_id===server.id),running=jobs.find(j=>j.status==='running'),queued=jobs.filter(j=>j.status==='queued').length;
+  const jobs=allTasks().filter(j=>j.server_id===server.id),running=jobs.find(j=>j.status==='running'),queued=jobs.filter(j=>j.status==='queued').length;
   if(!running&&!queued)return '';
   const label=(running?actionLabel(running.action)+' running':'Waiting to start')+' · '+queued+' queued';
   return `<span data-key="tasks" class="count-badge task-badge ${running?'task-running':''}" title="${e(label)}" aria-label="${e(label)}">${icon(running?'refresh':'clock')}<b>${queued}</b></span>`;
@@ -169,7 +174,10 @@ function visuals(){
 }
 function renderTop(){
   const warns=(state.data.warning_events?.unacknowledged||0)+state.data.servers.reduce((a,s)=>a+s.warnings.filter(w=>!w.dismissed&&(!state.data.warning_events||!w.event_id)).length,0), updates=state.data.servers.reduce((a,s)=>a+s.updates,0);
-  updateHTML($('#topbar'),`<div class="breadcrumbs">${button('mobile','','menu','ghost icon-button mobile-menu',`aria-label="Toggle server list" aria-controls="sidebar" aria-expanded="${state.mobile}"`)}<span>Workspace</span><span class="subtle-divider">/</span><span class="current">${e(current()?.name||'Servers')}</span></div><div class="top-actions">${admin()?iconButton('refresh-all','Refresh all servers','refresh'):''}${button('warnings',`<span class="chip-label">Warnings</span><b>${warns}</b>`,'warning','notification-chip warn')}${button('updates',`<span class="chip-label">Updates</span><b>${updates}</b>`,'download','notification-chip update')}<span class="divider"></span>${iconButton('theme','Switch colour theme',document.documentElement.dataset.theme==='dark'?'sun':'moon')}${iconButton('notifications','Open notifications','bell')}</div>`);
+  const tasks=allTasks(),running=tasks.filter(t=>t.status==='running').length,queued=tasks.filter(t=>t.status==='queued').length,failed=tasks.filter(t=>['failed','interrupted'].includes(t.status)).length,active=running+queued;
+  const taskSummary=(active?`${running} running · ${queued} queued`:'No active tasks')+(failed?` · ${failed} failed`:'');
+  const taskClass=`notification-chip tasks-chip ${running?'task-running':queued?'is-queued':failed?'has-failed':''}`;
+  updateHTML($('#topbar'),`<div class="breadcrumbs">${button('mobile','','menu','ghost icon-button mobile-menu',`aria-label="Toggle server list" aria-controls="sidebar" aria-expanded="${state.mobile}"`)}<span>Workspace</span><span class="subtle-divider">/</span><span class="current">${e(current()?.name||'Servers')}</span></div><div class="top-actions">${admin()?iconButton('refresh-all','Refresh all servers','refresh'):''}${button('tasks',`<span class="chip-label">Tasks</span><b>${active}</b>`,running?'refresh':queued?'clock':'activity',taskClass,`title="${e(taskSummary)}" aria-label="Tasks: ${e(taskSummary)}"`)}${button('warnings',`<span class="chip-label">Warnings</span><b>${warns}</b>`,'warning','notification-chip warn')}${button('updates',`<span class="chip-label">Updates</span><b>${updates}</b>`,'download','notification-chip update')}<span class="divider"></span>${iconButton('theme','Switch colour theme',document.documentElement.dataset.theme==='dark'?'sun':'moon')}${iconButton('notifications','Open notifications','bell')}</div>`);
 }
 function metricCard(label,ico,value,unit,detail,aside,pct,warning=false,extra=''){
   return `<article class="metric ${warning?'warning':''}"><div class="metric-label">${icon(ico)}${label}<span class="tag ${warning?'red':''}">${warning?'Attention':ico==='cpu'?'Live':ico==='memory'?'RAM':'Storage'}</span></div><div class="metric-number-row"><div class="metric-value">${value}<span>${unit}</span></div>${extra}</div><div class="meter ${warning?'warn':ico==='memory'?'memory':''}"><span style="width:${Math.max(0,Math.min(100,pct))}%"></span></div><div class="metric-bottom"><span>${detail}</span><span>${aside}</span></div></article>`;
@@ -197,7 +205,7 @@ function updateTag(s){
   if(u.status==='older')return `<span class="tag" title="${title}">Older target</span>`;
   if(u.status==='available')return `<span class="tag ${s.dismissed?'':'blue'}" title="${title}">${s.dismissed?'Dismissed':icon('download')+' Update'}</span>`;
   if(u.status==='current')return `<span class="tag green" title="${title}">Current</span>`;
-  return `<span class="tag" title="${title}">${u.status==='pinned'?'Pinned':u.status==='unknown'?'Check failed':u.status==='unverified'?'Version unverified':'Not checked'}</span>`;
+  return `<span class="tag" title="${title}">${u.status==='pinned'?'Pinned':u.status==='local'?'Local image':u.status==='unknown'?'Check failed':u.status==='unverified'?'Version unverified':'Not checked'}</span>`;
 }
 function containerStatus(c){
   if(c.state==='running'){
@@ -387,20 +395,20 @@ function finishDiscard(discard){
 }
 window.addEventListener('beforeunload',event=>{if(overlayDirty()){event.preventDefault();event.returnValue='';}});
 // Guard navigation between overlays as well as closing by X, Escape or backdrop.
-const overlayNavigation=new Set(['recorder-setup','recorder-remove','boot-history','resource-card-settings','notification-settings','job','prune','visuals','global-settings','server-settings','onboard','edit-connection','account','users','remove-user','remove-server','monitoring','security','security-policy','security-log','install-artifacts','install-artifact','footprint','resource-settings','bridge','bridge-record','bridge-matches','bridge-profile-history','bridge-identity-remove','bridge-profile-edit','mfa-begin','mfa-disable','mfa-recovery','warnings','updates','notifications','select-server','notice-server','logout']);
+const overlayNavigation=new Set(['recorder-setup','recorder-remove','boot-history','resource-card-settings','notification-settings','job','prune','visuals','global-settings','server-settings','onboard','edit-connection','account','users','remove-user','remove-server','monitoring','security','security-policy','security-log','install-artifacts','install-artifact','footprint','resource-settings','bridge','bridge-record','bridge-matches','bridge-profile-history','bridge-identity-remove','bridge-profile-edit','mfa-begin','mfa-disable','mfa-recovery','warnings','updates','notifications','tasks','select-server','notice-server','logout']);
 document.addEventListener('click',event=>{const action=event.target.closest('[data-action]')?.dataset.action;if(overlayNavigation.has(action)&&overlayDirty()){event.preventDefault();event.stopImmediatePropagation();const target=event.target.closest('[data-action]');requestDiscard(()=>target.click());}},true);
 let previousFocus=null;
 function modal(title,content,wide=false){
   document.dispatchEvent(new Event('harbour:overlay-close'));
   if(state.mobile)setMobilePanel(false);
   if(!state.modal)previousFocus=document.activeElement;
-  state.modal=title;state.notices=null;
+  state.modal=title;state.notices=null;state.tasks=null;
   $('#overlay').innerHTML=`<div class="modal-backdrop"><section class="modal ${wide?'wide':''}" role="dialog" aria-modal="true" aria-labelledby="modal-title"><header class="modal-header"><h2 id="modal-title">${title}</h2>${iconButton('close','Close dialog','close')}</header>${content}</section></div>`;
   if(typeof prepareDataTables==='function')prepareDataTables($('#overlay'));
   $('input,button,select,textarea',$('.modal'))?.focus();
   queueMicrotask(()=>document.querySelectorAll('#overlay form').forEach(markFormSaved));
 }
-function closeOverlay(force=false){if(!force&&overlayDirty()){requestDiscard(()=>closeOverlay(true));return false;}document.dispatchEvent(new Event('harbour:overlay-close'));hideHelpTooltip();state.modal=null;state.notices=null;$('#overlay').innerHTML='';previousFocus?.focus();return true;}
+function closeOverlay(force=false){if(!force&&overlayDirty()){requestDiscard(()=>closeOverlay(true));return false;}document.dispatchEvent(new Event('harbour:overlay-close'));hideHelpTooltip();state.modal=null;state.notices=null;state.tasks=null;$('#overlay').innerHTML='';previousFocus?.focus();return true;}
 const formError = (message,root) => {const el=$('.form-error',root||$('.global-settings-panel:not([hidden])')||$('#overlay')||document);if(el)el.textContent=message;else toast(message,true);};
 function thresholdFields(t){return `<div class="form-grid"><label>CPU warning (%)<input name="cpu" type="number" min="1" max="100" step="0.1" value="${t.cpu}" required></label><label>Memory warning (%)<input name="memory" type="number" min="1" max="100" step="0.1" value="${t.memory}" required></label><label>Disk warning (%)<input name="disk" type="number" min="1" max="100" step="0.1" value="${t.disk}" required></label><label>Disk free-space warning (GB)<input name="disk_free_gb" type="number" min="0" max="1000000" step="0.1" value="${t.disk_free_gb}" required></label><label>Temperature warning (°C)<input name="temperature" type="number" min="1" max="180" step="0.1" value="${t.temperature??80}" required></label></div>`;}
 function settings(server=false){
@@ -463,7 +471,7 @@ function dockerCommandText(commands){
 }
 function dockerTargetVersion(c,action){
   if(!['pull','pull_up','up'].includes(action))return '<span class="muted">Unchanged</span>';
-  if(c.update?.status==='pinned')return imageIdentity(c);
+  if(c.update?.status==='pinned'||c.update?.status==='local')return imageIdentity(c);
   if(!['available','current','older','unverified'].includes(c.update?.status))return '<span class="muted">Unknown</span>';
   const version=imageIdentity(c,true),available=c.update.status==='available';
   const source=c.update.error?'Last known · check failed':c.update.status==='older'?'Older target':'Last checked';
@@ -484,7 +492,7 @@ async function preview(action,targets,refreshImages=true){
   state.plan={...plan,action,server:s.id,selected,ids:new Set(services.map(c=>c.id)),created:Date.now()};
   refreshDockerPreview();
   const now=Date.now()/1000;
-  if(refreshImages&&['pull','pull_up'].includes(action)&&services.some(c=>c.update?.status!=='pinned'&&now-(c.update?.last_attempt||c.update?.checked||0)>60)){
+  if(refreshImages&&['pull','pull_up'].includes(action)&&services.some(c=>!['pinned','local'].includes(c.update?.status)&&now-(c.update?.last_attempt||c.update?.checked||0)>60)){
     const row=$('#docker-preview-status');
     updateText(row,'Checking configured image tags…');
     try{await api(`/servers/${s.id}/check-updates`,'POST',{targets});await load();}
@@ -531,6 +539,14 @@ function renderNotices(){
   for(const s of state.data.servers){if(kind==='warnings'||kind==='all')for(const w of s.warnings)if(!w.hidden)notices.push({id:w.id,kind:'warn',server:s,title:w.title,detail:w.detail,acknowledged:w.dismissed});if(kind==='updates'||kind==='all')for(const c of s.services||[])if(c.update?.status==='available'&&!c.dismissed)notices.push({kind:'update',server:s,service:c,title:c.name+' · image update',detail:c.image});}
   updateHTML($('#overlay'),`<div class="drawer-backdrop"><section class="drawer" role="dialog" aria-modal="true" aria-labelledby="notice-title"><header class="modal-header"><h2 id="notice-title">Notifications</h2>${iconButton('close','Close notifications','close')}</header><div class="tabs">${['all','warnings','updates'].map(k=>button('notice-tab',k[0].toUpperCase()+k.slice(1),'',kind===k?'active':'',`data-kind="${k}"`)).join('')}</div><div class="notification-actions">${notificationListActions(kind)}</div>${notices.map(n=>`<article data-key="notice:${e(n.server.id)}:${e(n.service?.id||n.id)}" class="notice ${n.kind}"><div class="notice-title">${icon(n.kind==='warn'?'warning':'download')}${e(n.title)}</div><p>${e(n.detail)}</p><div class="notice-actions">${button('notice-server',e(n.server.name),'server','text-button',`data-server="${e(n.server.id)}"`)}${n.service?button('dismiss','Dismiss','','ghost small',`data-server="${e(n.server.id)}" data-service="${e(n.service.id)}"`):'<span class="muted">'+(n.acknowledged?'Acknowledged':'Active warning')+'</span>'}</div></article>`).join('')||`<div class="empty">${icon('check')}<h3>Nothing new</h3><p>No ${kind==='all'?'notifications':kind} to show.</p></div>`}<p class="hint" style="margin-top:20px">Dismissed updates return when a different image is available. Acknowledged warnings stay listed and their indicators return when the issue clears and happens again.</p></section></div>`);
 }
+function renderTasks(){
+  const kind=state.tasks||'all',all=allTasks();
+  const isActive=t=>['running','queued'].includes(t.status),isCompleted=t=>t.status==='succeeded',isFailed=t=>['failed','interrupted'].includes(t.status);
+  const counts={all:all.length,active:all.filter(isActive).length,completed:all.filter(isCompleted).length,failed:all.filter(isFailed).length};
+  const visible=all.filter(t=>kind==='all'||(kind==='active'?isActive(t):kind==='completed'?isCompleted(t):isFailed(t)));
+  const tabs=[['all','All'],['active','Active'],['completed','Completed'],['failed','Failed']];
+  updateHTML($('#overlay'),`<div class="drawer-backdrop"><section class="drawer tasks-drawer" role="dialog" aria-modal="true" aria-labelledby="tasks-title"><header class="modal-header"><h2 id="tasks-title">Tasks</h2>${iconButton('close','Close tasks','close')}</header><div class="tabs">${tabs.map(([k,label])=>button('task-tab',`${label} <span class="tag">${counts[k]}</span>`,'',kind===k?'active':'',`data-kind="${k}"`)).join('')}</div>${visible.map(t=>{const active=isActive(t),tone=t.status==='succeeded'?'green':isFailed(t)?'red':t.status==='running'?'blue':'';const elapsed=t.finished&&t.created?` · ${duration(t.finished-t.created)}`:'';return `<article data-key="task:${e(t.id)}" class="notice task-drawer-item"><div class="task-drawer-head"><div class="notice-title ${t.status==='running'?'task-running':''}">${icon(t.status==='running'?'refresh':t.status==='queued'?'clock':t.status==='succeeded'?'check':isFailed(t)?'warning':'activity')}<span>${e(actionLabel(t.action))}</span></div><span class="tag ${tone}">${e(t.status)}</span></div><div class="task-drawer-meta">${e(t.actor)} · ${age(t.created)}${elapsed}</div>${(t.target_names||[]).length?`<p class="task-drawer-targets">${e((t.target_names||[]).join(' · '))}</p>`:''}${active?jobProgress(t):''}<div class="notice-actions">${button('notice-server',e(t.server_name),'server','text-button',`data-server="${e(t.server_id)}"`)}${!t.background&&admin()?button('job','Details','','ghost small',`data-id="${e(t.id)}"`):t.background?'<span class="muted">Background check</span>':''}</div></article>`;}).join('')||`<div class="empty">${icon('check')}<h3>No ${kind==='all'?'tasks':kind+' tasks'}</h3><p>${kind==='active'?'Nothing is running or queued right now.':'Server operations, updates and scheduled checks will appear here.'}</p></div>`}<p class="hint" style="margin-top:20px">Each server runs its own FIFO task queue independently of other hosts.</p></section></div>`);
+}
 
 document.addEventListener('click',async event=>{
   if(event.target.matches('input[type=checkbox]')){event.stopPropagation();return;}
@@ -559,7 +575,8 @@ document.addEventListener('click',async event=>{
     if(a==='close-mobile')return setMobilePanel(false);
     if(a==='select-server'||a==='notice-server'){state.server=el.dataset.id||el.dataset.server;localStorage.setItem('harbour-server',state.server);state.selected.clear();state.search='';state.mobile=false;closeOverlay(true);renderSidebar();renderTop();renderMain();syncMobilePanel();return;}
     if(a==='tab'){state.tab=el.dataset.tab;renderMain();return;}
-    if(['warnings','updates','notifications','notice-tab'].includes(a)){if(!state.notices)previousFocus=document.activeElement;state.modal=null;state.notices=a==='notifications'?'all':a==='notice-tab'?el.dataset.kind:a;renderNotices();$('.drawer button')?.focus();return;}
+    if(['warnings','updates','notifications','notice-tab'].includes(a)){if(!state.notices&&!state.tasks)previousFocus=document.activeElement;state.modal=null;state.tasks=null;state.notices=a==='notifications'?'all':a==='notice-tab'?el.dataset.kind:a;renderNotices();$('.drawer button')?.focus();return;}
+    if(a==='tasks'||a==='task-tab'){if(!state.tasks&&!state.notices)previousFocus=document.activeElement;state.modal=null;state.notices=null;const hasActive=allTasks().some(t=>['running','queued'].includes(t.status));state.tasks=a==='task-tab'?el.dataset.kind:(hasActive?'active':'all');renderTasks();$('.drawer button')?.focus();return;}
     if(a==='global-settings'||a==='server-settings')return settings(a==='server-settings');
     if(a==='onboard')return onboard();
     if(a==='edit-connection')return await editConnection();

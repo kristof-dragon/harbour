@@ -142,10 +142,15 @@ for unchanged containers. Activity lists failed lookups, and the host's image
 check timestamp records the last complete check. Pull previews refresh stale
 registry readings and display the latest results while the dialog is open.
 Standalone Apply follows the project's Compose policy. Its target column shows
-the last registry reading. Each server has its own task queue and dedicated
-worker so tasks and scheduled Docker update checks on one host never wait for
-other hosts; scheduled Docker inventory and update checks run independently of
-the resource-polling interval.
+the last registry reading. Image checks use registry `HEAD` digests first so
+unchanged public images consume no Docker Hub pull quota, skip locally built
+images without registry digests, and back off on rate-limit or permanent auth
+failures instead of retrying every 15 minutes. Each server has its own task
+queue and dedicated worker so tasks and scheduled Docker update checks on one
+host never wait for other hosts; scheduled Docker inventory and update checks
+run independently of the resource-polling interval. The top-bar **Tasks** menu
+shows running, queued, completed, failed and scheduled background tasks across
+all servers.
 
 The operation progress dialog updates Docker pull layers and Compose container
 statuses in place. Output uses terminal cursor movements, with plain text kept

@@ -235,6 +235,9 @@ def compare_versions(running, candidate):
 def running_image_match(service, update):
     # Classic Docker exposes the config ID; the containerd store exposes an
     # index/image ID and the actual container's platform manifest separately.
+    index_digest = update.get('index_digest')
+    if index_digest and index_digest in (service.get('repo_digests') or ()):
+        return True
     manifest = service.get('image_manifest_digest')
     if manifest and update.get('manifest_digest'):
         return manifest == update['manifest_digest']
@@ -341,11 +344,15 @@ def inventory():
         for port, bindings in (c["NetworkSettings"].get("Ports") or {}).items():
             ports.extend((b.get("HostIp", "") + ":" + b["HostPort"] + " → " + port) for b in (bindings or []))
         name = labels.get("com.docker.compose.service", c["Name"].lstrip("/"))
+        repo_digests = [ref.split('@', 1)[1] for ref in (image.get('RepoDigests') or []) if '@sha256:' in ref]
+        local_image = isinstance(image.get('RepoDigests'), list) and len(image['RepoDigests']) == 0
         services.append({
             "id": c["Id"], "name": name, "container": c["Name"].lstrip("/"),
             "project": project, "image": c["Config"]["Image"], "image_id": c["Image"],
             "image_manifest_digest": manifest.get('digest'),
             "image_id_kind": image_id_kind(image, c["Image"]),
+            "repo_digests": repo_digests,
+            "local_image": local_image,
             "version": image_version(image_labels) or image_version(manifest.get('annotations') or {}),
             "state": c["State"]["Status"], "health": c["State"].get("Health", {}).get("Status"),
             "started": c["State"].get("StartedAt"), "ports": ports,
@@ -1009,7 +1016,95 @@ def remote_config_digest(manifest, platform):
     return identity['digest'] if identity else None
 
 
-def registry_candidate(service, deadline):
+def parse_image_ref(image):
+    ref = image.split('@', 1)[0].strip()
+    if not ref:
+        return None
+    parts = ref.split('/')
+    if len(parts) > 1 and ('.' in parts[0] or ':' in parts[0] or parts[0] == 'localhost'):
+        registry = parts[0]
+        repo_tag = '/'.join(parts[1:])
+    else:
+        registry = 'registry-1.docker.io'
+        repo_tag = ref if '/' in ref else 'library/' + ref
+    if registry in ('docker.io', 'index.docker.io', 'registry.hub.docker.com'):
+        registry = 'registry-1.docker.io'
+        if '/' not in repo_tag:
+            repo_tag = 'library/' + repo_tag
+    last = repo_tag.rsplit('/', 1)[-1]
+    if ':' in last:
+        repo, tag = repo_tag.rsplit(':', 1)
+    else:
+        repo, tag = repo_tag, 'latest'
+    if not repo or not tag:
+        return None
+    return registry, repo, tag
+
+
+def is_rate_limit_error(message):
+    text = str(message or '').lower()
+    return any(token in text for token in ('toomanyrequests', 'too many requests', 'pull rate limit', 'rate limit'))
+
+
+def registry_head_digest(image, timeout=15):
+    """Fetch Docker-Content-Digest via HEAD so unchanged public images consume no pull quota."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    parsed = parse_image_ref(image)
+    if not parsed:
+        return 'fallback', None
+    registry, repo, tag = parsed
+    accept = (
+        'application/vnd.oci.image.index.v1+json, '
+        'application/vnd.docker.distribution.manifest.list.v2+json, '
+        'application/vnd.oci.image.manifest.v1+json, '
+        'application/vnd.docker.distribution.manifest.v2+json'
+    )
+    url = f'https://{registry}/v2/{repo}/manifests/{tag}'
+
+    def head(headers):
+        req = urllib.request.Request(url, method='HEAD', headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            digest = (resp.headers.get('Docker-Content-Digest') or '').strip()
+            if re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
+                return 'ok', digest
+            return 'fallback', None
+
+    try:
+        return head({'Accept': accept})
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            return 'rate_limited', 'toomanyrequests: Registry pull rate limit reached.'
+        if exc.code != 401:
+            return 'fallback', None
+        challenge = exc.headers.get('Www-Authenticate') or ''
+        if not challenge.lower().startswith('bearer '):
+            return 'fallback', None
+        params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        realm = params.pop('realm', '')
+        if not realm.startswith('https://'):
+            return 'fallback', None
+        try:
+            query = urllib.parse.urlencode(params)
+            token_url = realm + (('?' + query) if query else '')
+            with urllib.request.urlopen(token_url, timeout=timeout) as resp:
+                data = json.loads(resp.read(65536))
+            token = data.get('token') or data.get('access_token')
+            if not isinstance(token, str) or not token:
+                return 'fallback', None
+            return head({'Accept': accept, 'Authorization': 'Bearer ' + token})
+        except urllib.error.HTTPError as token_exc:
+            if token_exc.code == 429:
+                return 'rate_limited', 'toomanyrequests: Registry pull rate limit reached.'
+            return 'fallback', None
+        except Exception:
+            return 'fallback', None
+    except Exception:
+        return 'fallback', None
+
+
+def registry_candidate(service, deadline, index_digest=None):
     image, platform = service['image'], service['platform']
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -1018,6 +1113,8 @@ def registry_candidate(service, deadline):
     identity = remote_image_identity(raw, platform)
     if not identity:
         return {'error': 'Registry did not return an unambiguous image for this platform.'}
+    if index_digest:
+        identity['index_digest'] = index_digest
     if running_image_match(service, identity):
         identity['version'] = service.get('version') or identity['version']
         identity['platform_verified'] = True
@@ -1029,20 +1126,72 @@ def registry_candidate(service, deadline):
     return identity
 
 
-def check_updates(services, deadline=None):
+def check_updates(services, deadline=None, known_updates=None):
     cache = {}
+    head_cache = {}
+    rate_limited_registries = set()
+    known_updates = known_updates or {}
     deadline = time.monotonic() + 720 if deadline is None else deadline
     for s in services:
         image = s['image']
         if '@sha256:' in image or image.startswith('sha256:'):
             s['update'] = {'status': 'pinned', 'checked': time.time()}
             continue
+        if s.get('local_image'):
+            s['update'] = {'status': 'local', 'checked': time.time(),
+                           'reason': 'Locally built image; no remote registry digest to check.'}
+            continue
+        parsed = parse_image_ref(image)
+        registry = parsed[0] if parsed else ''
         key = (image, json.dumps(s['platform'], sort_keys=True))
+        known_key = json.dumps([image, s['platform']], sort_keys=True)
+        known = known_updates.get(known_key)
+        use_head = bool(s.get('repo_digests') or (known and known.get('index_digest')))
+        head_digest = None
+        if key not in cache and use_head:
+            if registry and registry in rate_limited_registries:
+                cache[key] = {'error': 'Registry rate limit reached (429 toomanyrequests). Retrying automatically later.', 'rate_limited': True}
+            else:
+                if image not in head_cache:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        head_cache[image] = ('deferred', 'Image check time budget exhausted.')
+                    else:
+                        head_cache[image] = registry_head_digest(image, timeout=min(15, remaining))
+                head_state, head_value = head_cache[image]
+                if head_state == 'deferred':
+                    cache[key] = {'error': head_value, 'deferred': True}
+                elif head_state == 'rate_limited':
+                    if registry:
+                        rate_limited_registries.add(registry)
+                    cache[key] = {'error': head_value, 'rate_limited': True}
+                elif head_state == 'ok':
+                    head_digest = head_value
+                    if head_digest in (s.get('repo_digests') or ()) or head_digest in (s.get('image_manifest_digest'), s.get('image_id')):
+                        # Same digest as the running image; skip manifest GET to preserve registry rate limits.
+                        cache[key] = {'index_digest': head_digest, 'digest': s.get('image_id'),
+                                      'manifest_digest': s.get('image_manifest_digest'),
+                                      'version': s.get('version'), 'platform_verified': True}
+                    elif known and known.get('index_digest') == head_digest:
+                        # Remote tag digest unchanged since the last full inspect; reuse cached platform metadata.
+                        cache[key] = dict(known)
         if key not in cache:
-            try:
-                cache[key] = registry_candidate(s, deadline)
-            except Exception as exc:
-                cache[key] = {'error': str(exc)[:400]}
+            if registry and registry in rate_limited_registries:
+                cache[key] = {'error': 'Registry rate limit reached (429 toomanyrequests). Retrying automatically later.', 'rate_limited': True}
+            else:
+                try:
+                    cache[key] = registry_candidate(s, deadline, index_digest=head_digest)
+                except Exception as exc:
+                    message = str(exc)[:400]
+                    limited = is_rate_limit_error(message)
+                    if limited and registry:
+                        rate_limited_registries.add(registry)
+                    cache[key] = {'error': message, **({'rate_limited': True} if limited else {})}
+                else:
+                    if is_rate_limit_error(cache[key].get('error')):
+                        if registry:
+                            rate_limited_registries.add(registry)
+                        cache[key]['rate_limited'] = True
         result = cache[key]
         if result.get('platform_verified') is False and not running_image_match(s, result):
             result = {'error': 'Could not verify the registry image platform.'}
@@ -1435,7 +1584,7 @@ def handle(request, emit=None):
             examined = set(request.get('examined_containers') or [])
             selected = [s for s in services if s['id'] not in examined and
                         (not targets or s['id'] in targets or (s.get('project') and 'group:' + s['project'] in targets))]
-            check_updates(selected, check_deadline)
+            check_updates(selected, check_deadline, known_updates=request.get('known_updates'))
         if request.get('resources') is False:
             return {'services': services, 'docker': run(['docker', 'version', '--format', '{{.Server.Version}}']).strip() if docker else None}
         return {"metrics": metrics(docker=docker), "services": services}
