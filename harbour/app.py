@@ -9,7 +9,6 @@ import shlex
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -28,9 +27,9 @@ from .auth import authenticated, admin
 from .docker_updates import merge_inventory, preserve_update_checks
 from . import network_diagnostics, network_reports, footprint, bridge, resource_limits, resource_settings, warning_events, modem
 
-pool = ThreadPoolExecutor(max_workers=4)
+task_workers = None
 resource_workers = None
-inventory_attempts = {}
+update_attempts = {}
 scheduler_guard = threading.RLock()
 scheduler_wake = polling.changed
 stop = threading.Event()
@@ -39,8 +38,17 @@ locks_guard = threading.Lock()
 queue_guard = threading.RLock()
 job_queues = {}
 detail_refreshes = set()
+active_server_polls = {}
 resource_locks = {}
 STATIC = Path(__file__).with_name("static")
+
+
+def get_task_workers():
+    global task_workers
+    with queue_guard:
+        if task_workers is None:
+            task_workers = polling.ServerTaskWorkers()
+        return task_workers
 
 
 def server_lock(id_):
@@ -93,45 +101,101 @@ def refresh_inventory(id_, updates=False, targets=()):
             row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
             if not row or connection_signature(dict(row)) != connection_signature(server):
                 return
+            now = time.time()
             snapshot = json.loads(row['snapshot'])
             services = result.get('services', [])
-            failures = merge_inventory(snapshot, services, updates, targets, time.time())
+            failures = merge_inventory(snapshot, services, updates, targets, now)
             snapshot['docker'] = result.get('docker')
             if snapshot.get('metrics'):
                 snapshot['metrics']['docker'] = result.get('docker')
             snapshot.pop('docker_error', None)
-            con.execute('UPDATE servers SET snapshot=?,update_checked=? WHERE id=?',
-                        (json.dumps(snapshot), time.time() if updates and not targets and not failures else row['update_checked'], id_))
-            warning_events.observe_inventory(con, dict(row), snapshot, time.time())
+            con.execute('UPDATE servers SET snapshot=?,update_checked=?,inventory_attempt=? WHERE id=?',
+                        (json.dumps(snapshot), now if updates and not targets and not failures else row['update_checked'], now, id_))
+            warning_events.observe_inventory(con, dict(row), snapshot, now)
+        if updates and not targets:
+            with scheduler_guard:
+                update_attempts[id_] = now
     except Exception as exc:
         # A Docker/registry failure must not mark a responding host down or insert
         # a missing resource sample while its dedicated worker is healthy.
+        now = time.time()
         with store.db() as con:
             con.execute('BEGIN IMMEDIATE')
             row = con.execute('SELECT * FROM servers WHERE id=?', (id_,)).fetchone()
             if row and connection_signature(dict(row)) == connection_signature(server):
                 snapshot = json.loads(row['snapshot'])
                 snapshot['docker_error'] = str(exc)[:1000]
-                con.execute('UPDATE servers SET snapshot=? WHERE id=?', (json.dumps(snapshot), id_))
-                warning_events.observe_inventory(con, dict(row), snapshot, time.time(), snapshot['docker_error'])
+                con.execute('UPDATE servers SET snapshot=?,inventory_attempt=? WHERE id=?', (json.dumps(snapshot), now, id_))
+                warning_events.observe_inventory(con, dict(row), snapshot, now, snapshot['docker_error'])
+        if updates and not targets:
+            with scheduler_guard:
+                update_attempts[id_] = now
         raise
     clear_resolved_warning_dismissals(id_)
     return failures
 
 
-def poll_one(server, lock):
-    try:
-        now = time.time()
-        due = now - server['update_checked'] > history.policy()['update_check_hours']*3600
+def update_check_due(server, now=None, policy=None):
+    if server['server_type'] != 'docker' or not server['monitoring_enabled']:
+        return False
+    now = time.time() if now is None else now
+    retry_after = json.loads(server['snapshot']).get('update_retry_after', 0)
+    if retry_after:
+        return now >= retry_after
+    hours = (policy or history.policy())['update_check_hours']
+    return now - (server['update_checked'] or 0) > hours * 3600
+
+
+def server_poll_due(server, now, policy):
+    if server['server_type'] != 'docker' or not server['monitoring_enabled']:
+        return False, False
+    inventory_seconds = server.get('inventory_seconds') or 300
+    inventory_due = now - (server.get('inventory_attempt') or 0) >= inventory_seconds
+    update_due = False
+    if update_check_due(server, now, policy):
         retry_after = json.loads(server['snapshot']).get('update_retry_after', 0)
-        refresh_inventory(server['id'], not server.get('_details_only') and (now >= retry_after if retry_after else due))
+        backoff = min(inventory_seconds, 900)
+        with scheduler_guard:
+            last_update = update_attempts.get(server['id'], 0)
+        update_due = (not retry_after and now - last_update >= backoff) or (
+            bool(retry_after) and (last_update < retry_after or now - last_update >= backoff)
+        )
+    return inventory_due, update_due
+
+
+def poll_one(server, details_only=False):
+    id_ = server['id']
+    started = time.time()
+    updates = False
+    before_attempt = server.get('inventory_attempt')
+    try:
+        latest = store.one('SELECT * FROM servers WHERE id=?', (id_,))
+        if not latest or connection_signature(latest) != connection_signature(server):
+            return
+        before_attempt = latest['inventory_attempt']
+        if not details_only and (latest['server_type'] != 'docker' or not latest['monitoring_enabled']):
+            return
+        updates = not details_only and update_check_due(latest, started)
+        with queue_guard:
+            active_server_polls[id_] = 'check' if updates else 'Docker inventory refresh'
+        if updates:
+            with scheduler_guard:
+                update_attempts[id_] = started
+        refresh_inventory(id_, updates)
     except Exception:
         pass  # Persisted on the server and surfaced in the dashboard.
     finally:
-        with scheduler_guard:
-            inventory_attempts[server['id']] = time.time()
-        lock.release()
-        dispatch_queued(server['id'])
+        with queue_guard:
+            active_server_polls.pop(id_, None)
+        now = time.time()
+        if updates:
+            with scheduler_guard:
+                update_attempts[id_] = now
+        # Ensure inventory_attempt advances even when refresh_inventory is mocked or returns early.
+        with store.db() as con:
+            row = con.execute('SELECT inventory_attempt FROM servers WHERE id=?', (id_,)).fetchone()
+            if row and row['inventory_attempt'] == before_attempt:
+                con.execute('UPDATE servers SET inventory_attempt=? WHERE id=?', (now, id_))
 
 
 def poll_resources(server, lock, cancel=None, background=False, raise_errors=False, release_lock=True):
@@ -262,12 +326,16 @@ def poll_due():
             resource_workers = polling.ServerWorkers(run_resource_worker)
         servers = store.rows('SELECT * FROM servers')
         ssh.sync_resources(servers)
-        interval = history.policy()['poll_seconds']
+        policy = history.policy()
+        interval = policy['poll_seconds']
         resource_workers.sync({s['id']: (connection_signature(s), bool(s['monitoring_enabled']), s['poll_seconds'] or interval) for s in servers})
-        for id_ in inventory_attempts.keys() - {s['id'] for s in servers}:
-            inventory_attempts.pop(id_, None)
+        for id_ in polling.consume_inventory_resets():
+            update_attempts.pop(id_, None)
+        for id_ in update_attempts.keys() - {s['id'] for s in servers}:
+            update_attempts.pop(id_, None)
+        now = time.time()
         for server in servers:
-            due = time.time() - (server['last_attempt'] or 0) >= (server['poll_seconds'] or interval)
+            due = now - (server['last_attempt'] or 0) >= (server['poll_seconds'] or interval)
             if server['monitoring_enabled'] and due:
                 resource_workers.request(server['id'])
     # Never hold the scheduler lock while dispatching Docker jobs: their completion
@@ -275,30 +343,45 @@ def poll_due():
     with queue_guard:
         for id_ in list(job_queues):
             dispatch_queued(id_)
+    now = time.time()
     for server in servers:
+        id_ = server['id']
         with queue_guard:
-            details_due = server['id'] in detail_refreshes
-        with scheduler_guard:
-            last = inventory_attempts.get(server['id'], server['last_attempt'] or 0)
-        inventory_due = (server['server_type'] == 'docker' and server['monitoring_enabled']
-                         and time.time() - last >= server.get('inventory_seconds', 300))
-        if inventory_due or details_due:
-            lock = server_lock(server['id'])
-            if not lock.acquire(blocking=False):
-                continue
-            with queue_guard:
-                server['_details_only'] = server['id'] in detail_refreshes
-                detail_refreshes.discard(server['id'])
-            with scheduler_guard:
-                inventory_attempts[server['id']] = time.time()
-            try:
-                pool.submit(poll_one, server, lock)
-            except Exception:
-                if server['_details_only']:
-                    with queue_guard:
-                        detail_refreshes.add(server['id'])
+            details_due = id_ in detail_refreshes
+            has_queued_jobs = bool(job_queues.get(id_))
+        if has_queued_jobs:
+            continue
+        inventory_due, update_due = server_poll_due(server, now, policy)
+        if not (inventory_due or update_due or details_due):
+            continue
+        lock = server_lock(id_)
+        if not lock.acquire(blocking=False):
+            continue
+        latest = store.one('SELECT * FROM servers WHERE id=?', (id_,))
+        if not latest or connection_signature(latest) != connection_signature(server):
+            lock.release()
+            continue
+        with queue_guard:
+            if job_queues.get(id_):
                 lock.release()
-                raise
+                dispatch_queued(id_)
+                continue
+            details_only = id_ in detail_refreshes
+            if not details_only:
+                inv_due, upd_due = server_poll_due(latest, now, policy)
+                if not (inv_due or upd_due):
+                    lock.release()
+                    continue
+            detail_refreshes.discard(id_)
+        workers = get_task_workers()
+        try:
+            workers.submit(id_, run_server_queue, id_, 'poll', (latest, details_only), lock, workers)
+        except Exception:
+            if details_only:
+                with queue_guard:
+                    detail_refreshes.add(id_)
+            lock.release()
+            raise
 
 
 def poll_loop():
@@ -335,7 +418,7 @@ def retention_loop():
 
 @asynccontextmanager
 async def lifespan(app):
-    global resource_workers
+    global resource_workers, task_workers
     auth.trusted_proxies()
     store.initialize()
     install_artifacts.recover()
@@ -345,7 +428,10 @@ async def lifespan(app):
     call_endpoint.initialize()
     network_diagnostics.initialize()
     with queue_guard:
+        job_queues.clear()
         detail_refreshes.clear()
+        active_server_polls.clear()
+        task_workers = polling.ServerTaskWorkers()
     if store.DEMO:
         demo.seed()
         demo.seed_history()
@@ -354,7 +440,8 @@ async def lifespan(app):
     stop.clear()
     scheduler_wake.clear()
     with scheduler_guard:
-        inventory_attempts.clear()
+        polling.consume_inventory_resets()
+        update_attempts.clear()
         resource_workers = polling.ServerWorkers(run_resource_worker)
     footprint.reset()
     footprint_thread = threading.Thread(target=footprint.run, args=(stop,), daemon=True)
@@ -380,6 +467,15 @@ async def lifespan(app):
         collector_setup.close_all()
         scheduler_wake.set()
         thread.join()
+        with queue_guard:
+            workers = task_workers
+        if workers is not None:
+            workers.close()
+        with queue_guard:
+            job_queues.clear()
+            detail_refreshes.clear()
+            active_server_polls.clear()
+            task_workers = None
         resource_workers.close()
         resource_workers = None
         ssh.close_resources()
@@ -856,15 +952,18 @@ def save_server_settings(id_: str, body: ServerSettingsInput, user=Depends(admin
             elif thresholds_for(server) != next_thresholds:
                 warning_events.configuration_changed(con, id_)
             if body.enabled and not server['monitoring_enabled']:
-                con.execute('UPDATE servers SET last_attempt=NULL WHERE id=?', (id_,))
+                con.execute('UPDATE servers SET last_attempt=NULL,inventory_attempt=NULL WHERE id=?', (id_,))
             if server['server_type'] != body.server_type:
                 snapshot = {} if 'openwrt' in (server['server_type'], body.server_type) else json.loads(server['snapshot'])
                 snapshot['services'] = []
                 snapshot.get('metrics', {})['docker'] = None
                 if 'openwrt' in (server['server_type'], body.server_type):
                     con.execute("UPDATE servers SET resource_catalog='{}' WHERE id=?", (id_,))
-                con.execute("UPDATE servers SET snapshot=?,error=NULL,checked=NULL,last_attempt=NULL,update_checked=0,connection_status='pending' WHERE id=?",
+                con.execute("UPDATE servers SET snapshot=?,error=NULL,checked=NULL,last_attempt=NULL,inventory_attempt=NULL,update_checked=0,connection_status='pending' WHERE id=?",
                             (json.dumps(snapshot), id_))
+        if (body.enabled and not server['monitoring_enabled']) or server['server_type'] != body.server_type:
+            with scheduler_guard:
+                update_attempts.pop(id_, None)
     finally:
         lock.release()
     scheduler_wake.set()
@@ -885,9 +984,11 @@ def save_server_type(id_: str, body: ServerTypeInput, user=Depends(admin)):
             with store.db() as con:
                 if 'openwrt' in (server['server_type'], body.server_type):
                     con.execute("UPDATE servers SET resource_catalog='{}' WHERE id=?", (id_,))
-                con.execute("UPDATE servers SET server_type=?,snapshot=?,error=NULL,checked=NULL,last_attempt=NULL,update_checked=0,connection_status='pending' WHERE id=?",
+                con.execute("UPDATE servers SET server_type=?,snapshot=?,error=NULL,checked=NULL,last_attempt=NULL,inventory_attempt=NULL,update_checked=0,connection_status='pending' WHERE id=?",
                             (body.server_type, json.dumps(snapshot), id_))
                 warning_events.invalidate(con, id_)
+            with scheduler_guard:
+                update_attempts.pop(id_, None)
     finally:
         lock.release()
     scheduler_wake.set()
@@ -1092,11 +1193,13 @@ def update_connection(id_: str, body: ServerInput, request: Request, user=Depend
         server = get_server(id_)
         key_id, encrypted_password = connection_credential(body, server)
         with store.db() as con:
-            con.execute("UPDATE servers SET name=?,host=?,port=?,username=?,fingerprint=?,key_id=?,auth_method=?,password_encrypted=?,error=NULL,checked=NULL,connection_status='pending',last_attempt=NULL,latency_ms=NULL,update_checked=0 WHERE id=?",
+            con.execute("UPDATE servers SET name=?,host=?,port=?,username=?,fingerprint=?,key_id=?,auth_method=?,password_encrypted=?,error=NULL,checked=NULL,connection_status='pending',last_attempt=NULL,inventory_attempt=NULL,latency_ms=NULL,update_checked=0 WHERE id=?",
                         (body.name, body.host, body.port, body.username, body.fingerprint, key_id, body.auth_method, encrypted_password, id_))
             warning_events.invalidate(con, id_, reason='settings_changed')
             if server['key_id'] and server['key_id'] != key_id:
                 con.execute('DELETE FROM ssh_keys WHERE id=? AND NOT EXISTS (SELECT 1 FROM servers WHERE key_id=?)', (server['key_id'], server['key_id']))
+        with scheduler_guard:
+            update_attempts.pop(id_, None)
         auth.log(user['name'], auth.client_ip(request), 'ssh_connection_changed', f'{body.username}@{body.host}:{body.port} · {body.auth_method}')
     finally:
         lock.release()
@@ -1120,6 +1223,16 @@ def delete_server(id_: str, user=Depends(admin)):
         store.execute("DELETE FROM servers WHERE id=?", (id_,))
         if server["key_id"]:
             store.execute("DELETE FROM ssh_keys WHERE id=? AND NOT EXISTS (SELECT 1 FROM servers WHERE key_id=?)", (server["key_id"], server["key_id"]))
+        with queue_guard:
+            detail_refreshes.discard(id_)
+            dropped = list(job_queues.pop(id_, ()))
+        if dropped:
+            now = time.time()
+            with store.db() as con:
+                con.executemany("UPDATE jobs SET status='failed',finished=?,output='Server was removed before this task started.' WHERE id=? AND status='queued'",
+                                [(now, task[4]) for task in dropped])
+        with scheduler_guard:
+            update_attempts.pop(id_, None)
     finally:
         lock.release()
     scheduler_wake.set()
@@ -1222,8 +1335,39 @@ def queue_job(id_, action, targets, user, commands=None, job_id=None, expected_c
     return {"id": job_id}
 
 
+def run_server_queue(id_, initial_kind, initial_payload, lock, workers):
+    """Drain one host's task queue sequentially on its own worker thread."""
+    kind, payload = initial_kind, initial_payload
+    locked = True
+    needs_wake = False
+    try:
+        while True:
+            if kind == 'job':
+                work_job(*payload)
+            else:
+                poll_one(*payload)
+            with queue_guard:
+                if workers.closed:
+                    break
+                pending = job_queues.get(id_)
+                if pending:
+                    kind, payload = 'job', pending.popleft()
+                    if not pending:
+                        job_queues.pop(id_, None)
+                    continue
+                needs_wake = id_ in detail_refreshes
+                lock.release()
+                locked = False
+                break
+        if needs_wake:
+            scheduler_wake.set()
+    finally:
+        if locked:
+            lock.release()
+
+
 def dispatch_queued(id_):
-    """Reserve one host per worker; waiting tasks never consume worker threads."""
+    """Start this server's dedicated task worker if idle; other servers never wait."""
     with queue_guard:
         pending = job_queues.get(id_)
         if not pending:
@@ -1234,8 +1378,9 @@ def dispatch_queued(id_):
         task = pending.popleft()
         if not pending:
             job_queues.pop(id_, None)
+        workers = get_task_workers()
         try:
-            pool.submit(work_job, *task, lock)
+            workers.submit(id_, run_server_queue, id_, 'job', task, lock, workers)
         except Exception:
             lock.release()
             store.execute("UPDATE jobs SET status='failed',finished=?,output='Unable to start task worker' WHERE id=?", (time.time(), task[4]))
@@ -1249,11 +1394,13 @@ def queue_details(job, pending=None):
         waiting = [item for item in pending if item['status'] == 'queued']
         job['queue_position'] = next((i+1 for i,item in enumerate(waiting) if item['id'] == job['id']), 1)
         running = next((item for item in pending if item['status'] == 'running'), None)
-        job['waiting_for'] = running['action'] if running else 'server availability'
+        with queue_guard:
+            active_poll = active_server_polls.get(job['server_id'])
+        job['waiting_for'] = running['action'] if running else (active_poll or 'server availability')
     return job
 
 
-def work_job(server, action, targets, commands, job_id, lock):
+def work_job(server, action, targets, commands, job_id):
     progress = {'completed': 0, 'total': len(commands or []), 'label': 'Connecting to server', 'started': time.time(), 'phase': 'connecting', 'phase_started': time.time()}
     live_output, previous_output, last_saved = '', '', 0
     terminal = remote_probe.TerminalOutput()
@@ -1332,17 +1479,17 @@ def work_job(server, action, targets, commands, job_id, lock):
             output, status = result["output"], "succeeded" if result["ok"] else "failed"
             if result['ok'] and has_streamed_output:
                 output = live_output
-        progress['label'] = 'Completed' if status == 'succeeded' else 'Failed'
-        store.execute("UPDATE jobs SET status=?,output=?,finished=?,progress=? WHERE id=?", (status, output[-60000:], time.time(), json.dumps(progress), job_id))
-    except Exception as exc:
-        progress['label'] = 'Failed'
-        store.execute("UPDATE jobs SET status='failed',output=?,finished=?,progress=? WHERE id=?", ((live_output+'\n'+str(exc))[-60000:], time.time(), json.dumps(progress), job_id))
-    finally:
         if refresh_details:
             with queue_guard:
                 detail_refreshes.add(server['id'])
-        lock.release()
-        dispatch_queued(server['id'])
+        progress['label'] = 'Completed' if status == 'succeeded' else 'Failed'
+        store.execute("UPDATE jobs SET status=?,output=?,finished=?,progress=? WHERE id=?", (status, output[-60000:], time.time(), json.dumps(progress), job_id))
+    except Exception as exc:
+        if refresh_details:
+            with queue_guard:
+                detail_refreshes.add(server['id'])
+        progress['label'] = 'Failed'
+        store.execute("UPDATE jobs SET status='failed',output=?,finished=?,progress=? WHERE id=?", ((live_output+'\n'+str(exc))[-60000:], time.time(), json.dumps(progress), job_id))
 
 
 @app.post("/api/servers/{id_}/refresh")

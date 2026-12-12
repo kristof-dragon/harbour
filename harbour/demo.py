@@ -89,8 +89,8 @@ def seed_history():
             remote_probe.hardware_reading('demo:power', 'CPU package power', 24.5, 'W', 'Synthetic demo')])
         sensors = [] if server["id"] == "edge" else [{"id": "demo:cpu", "label": "CPU package", "celsius": 48.2 if server["id"] != "luna" else 57.5, "cpu": True}, {"id": "demo:nvme", "label": "NVMe composite", "celsius": 39.4, "cpu": False}]
         metrics["temperature"] = remote_probe.temperature_summary(metrics.get("temperature", {}).get("sensors", sensors))
-        store.execute("UPDATE servers SET snapshot=?,connection_status='up',latency_ms=?,last_attempt=COALESCE(last_attempt,?) WHERE id=?",
-                      (json.dumps(snapshot), {"atlas": 1.8, "luna": 2.4, "edge": 18.6, "backup": 3.2}.get(server["id"], 2), now, server["id"]))
+        store.execute("UPDATE servers SET snapshot=?,connection_status='up',latency_ms=?,last_attempt=COALESCE(last_attempt,?),inventory_attempt=COALESCE(inventory_attempt,?) WHERE id=?",
+                      (json.dumps(snapshot), {"atlas": 1.8, "luna": 2.4, "edge": 18.6, "backup": 3.2}.get(server["id"], 2), now, now, server["id"]))
         if store.one("SELECT 1 FROM resource_history WHERE server_id=? LIMIT 1", (server["id"],)):
             continue
         # Synthetic one-day history for exploring every chart mode, demo database only.

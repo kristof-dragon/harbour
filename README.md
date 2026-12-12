@@ -142,7 +142,10 @@ for unchanged containers. Activity lists failed lookups, and the host's image
 check timestamp records the last complete check. Pull previews refresh stale
 registry readings and display the latest results while the dialog is open.
 Standalone Apply follows the project's Compose policy. Its target column shows
-the last registry reading.
+the last registry reading. Each server has its own task queue and dedicated
+worker so tasks and scheduled Docker update checks on one host never wait for
+other hosts; scheduled Docker inventory and update checks run independently of
+the resource-polling interval.
 
 The operation progress dialog updates Docker pull layers and Compose container
 statuses in place. Output uses terminal cursor movements, with plain text kept

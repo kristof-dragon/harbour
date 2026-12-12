@@ -278,8 +278,11 @@ def save_server_monitoring(id_: str, body: ServerMonitoring, user=Depends(admin)
     with store.db() as con:
         con.execute("UPDATE servers SET monitoring_enabled=?,poll_seconds=? WHERE id=?", (int(body.enabled), body.poll_seconds, id_))
         if body.enabled and not server["monitoring_enabled"]:
-            con.execute("UPDATE servers SET last_attempt=NULL WHERE id=?", (id_,))
-    polling.changed.set()
+            con.execute("UPDATE servers SET last_attempt=NULL,inventory_attempt=NULL WHERE id=?", (id_,))
+    if body.enabled and not server["monitoring_enabled"]:
+        polling.reset_inventory(id_)
+    else:
+        polling.changed.set()
     return {"ok": True}
 
 

@@ -207,10 +207,12 @@ def test_monitoring_policy_validation_and_pausing(client,monkeypatch):
     store.execute('UPDATE servers SET last_attempt=?',(time.time(),))
     store.execute('UPDATE servers SET last_attempt=0 WHERE id="atlas"')
     submitted=[]
-    class FakePool:
-        def submit(self, fn, server, lock):
-            submitted.append(server['id']);lock.release()
-    monkeypatch.setattr(module,'pool',FakePool())
+    class FakeWorkers:
+        def submit(self, server_id, fn, id_, kind, payload, lock, workers):
+            submitted.append(server_id);lock.release()
+        def close(self):
+            pass
+    monkeypatch.setattr(module,'task_workers',FakeWorkers())
     module.poll_due();assert not submitted
     client.put('/api/servers/atlas/monitoring',json={'enabled':True,'poll_seconds':600})
     module.poll_due();assert submitted==['atlas']

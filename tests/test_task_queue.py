@@ -141,24 +141,102 @@ def test_queued_compose_identity_survives_recreation_but_commands_must_match(cli
 
 
 def test_resource_pool_does_not_wait_for_saturated_docker_workers(client,monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
     blocker=threading.Event();entered=threading.Event()
-    with ThreadPoolExecutor(max_workers=1) as busy:
-        monkeypatch.setattr(module,'pool',busy)
-        busy.submit(lambda:(entered.set(),blocker.wait(3)));assert entered.wait(1)
-        store.execute('UPDATE servers SET last_attempt=?',(time.time(),))
-        store.execute("UPDATE servers SET last_attempt=0 WHERE id='atlas'")
-        seen=threading.Event()
-        original=module.poll_resources
-        def resources(server,lock,**kwargs):
-            try:original(server,lock,**kwargs)
-            finally:seen.set()
-        monkeypatch.setattr(module,'poll_resources',resources)
-        try:
-            module.poll_due()  # Inventory waits for a worker; resources start independently.
-            module.poll_due()  # Repeated scheduling does not duplicate a resource check.
-            assert seen.wait(1) and module.server_lock('atlas').locked()
-        finally:blocker.set()
+    def slow_inventory(id_, updates=False, targets=()):
+        entered.set();blocker.wait(3)
+    monkeypatch.setattr(module,'refresh_inventory',slow_inventory)
+    store.execute('UPDATE servers SET last_attempt=?,inventory_attempt=?',(time.time(),time.time()))
+    store.execute("UPDATE servers SET last_attempt=0,inventory_attempt=0 WHERE id='atlas'")
+    seen=threading.Event()
+    original=module.poll_resources
+    def resources(server,lock,**kwargs):
+        try:original(server,lock,**kwargs)
+        finally:seen.set()
+    monkeypatch.setattr(module,'poll_resources',resources)
+    try:
+        module.poll_due()  # Inventory runs on the server's task worker; resources start independently.
+        assert entered.wait(1)
+        module.poll_due()  # Repeated scheduling does not duplicate a resource check.
+        assert seen.wait(1) and module.server_lock('atlas').locked()
+    finally:blocker.set()
+
+
+def test_each_server_has_independent_task_queue_beyond_four_hosts(client,monkeypatch):
+    monkeypatch.setattr(store,'DEMO',False)
+    for index in range(4):
+        source = module.get_server('atlas') | {'id': f'extra-{index}', 'name': f'Extra {index}'}
+        columns = ','.join(source)
+        store.execute(f"INSERT INTO servers ({columns}) VALUES ({','.join('?' for _ in source)})", tuple(source.values()))
+    blocked_hosts = ['atlas', 'luna', 'extra-0', 'extra-1', 'extra-2', 'extra-3']
+    free_hosts = ['edge', 'backup']
+    entered = {host: threading.Event() for host in blocked_hosts}
+    release = threading.Event()
+    threads = {}
+    calls = []
+    guard = threading.Lock()
+    def request(server, payload, on_event=None, **kwargs):
+        host = server['id']
+        with guard:
+            threads.setdefault(host, set()).add(threading.current_thread().name)
+            calls.append((host, payload.get('action') or payload.get('operation')))
+        if host in entered and payload.get('action') == 'pull':
+            entered[host].set()
+            assert release.wait(5)
+        if payload.get('operation') == 'resources':
+            return {'metrics': json.loads(server['snapshot'])['metrics'], 'latency_ms': 2.0}
+        if payload.get('operation') == 'snapshot':
+            return {'services': json.loads(server['snapshot'])['services'], 'docker': '29'}
+        return {'ok': True, 'output': 'Done'}
+    monkeypatch.setattr(ssh, 'request', request)
+    blocked_jobs = {}
+    for host in blocked_hosts:
+        target = 'group:nextcloud' if host == 'luna' else 'group:immich'
+        blocked_jobs[host] = submit(client, 'pull', host, [target])
+    try:
+        assert all(event.wait(2) for event in entered.values())
+        queued_stop = submit(client, 'stop', 'atlas', ['group:immich'])
+        queued_start = submit(client, 'start', 'atlas', ['group:immich'])
+        assert client.get('/api/jobs/' + queued_stop).json()['queue_position'] == 1
+        assert client.get('/api/jobs/' + queued_start).json()['queue_position'] == 2
+        # Hosts 7 and 8 run immediately instead of waiting behind the 6 busy hosts.
+        edge_job = submit(client, 'restart', 'edge', ['group:websites'])
+        backup_job = client.post('/api/servers/backup/refresh').json()['id']
+        assert wait_job(client, edge_job)['status'] == 'succeeded'
+        assert wait_job(client, backup_job)['status'] == 'succeeded'
+        assert all(threads[host] == {'tasks-' + host} for host in blocked_hosts + free_hosts)
+    finally:
+        release.set()
+    for host, job_id in blocked_jobs.items():
+        assert wait_job(client, job_id)['status'] == 'succeeded'
+    assert wait_job(client, queued_stop)['status'] == 'succeeded'
+    assert wait_job(client, queued_start)['status'] == 'succeeded'
+    assert [action for host, action in calls if host == 'atlas'] == ['pull', 'stop', 'start']
+    assert not module.job_queues
+
+
+def test_queued_task_reports_waiting_for_background_update_check_without_blocking_other_hosts(client,monkeypatch):
+    monkeypatch.setattr(store, 'DEMO', False)
+    store.execute('UPDATE servers SET update_checked=?,inventory_attempt=?', (time.time(), time.time()))
+    store.execute("UPDATE servers SET update_checked=0 WHERE id='atlas'")
+    started = threading.Event(); release = threading.Event()
+    def request(server, payload, on_event=None, **kwargs):
+        if server['id'] == 'atlas' and payload['operation'] == 'snapshot':
+            assert payload['updates'] is True
+            started.set(); assert release.wait(5)
+            return {'services': json.loads(server['snapshot'])['services'], 'docker': '29'}
+        return {'ok': True, 'output': 'Done'}
+    monkeypatch.setattr(ssh, 'request', request)
+    module.poll_due()
+    assert started.wait(2)
+    try:
+        queued = submit(client, 'restart', 'atlas', ['group:immich'])
+        info = client.get('/api/jobs/' + queued).json()
+        assert info['status'] == 'queued' and info['queue_position'] == 1 and info['waiting_for'] == 'check'
+        other = submit(client, 'restart', 'luna', ['group:nextcloud'])
+        assert wait_job(client, other)['status'] == 'succeeded'
+    finally:
+        release.set()
+    assert wait_job(client, queued)['status'] == 'succeeded'
 
 
 def test_dashboard_keeps_all_pending_jobs_beyond_recent_activity_limit(client):

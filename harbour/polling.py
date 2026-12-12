@@ -1,4 +1,4 @@
-"""One resource worker per host; at most one pending or active check each."""
+"""Per-host resource workers and dedicated per-host task workers."""
 import logging
 import math
 import threading
@@ -7,6 +7,21 @@ import time
 from .ssh import Cancellation, Cancelled
 
 changed = threading.Event()
+_inventory_resets = set()
+_inventory_resets_lock = threading.Lock()
+
+
+def reset_inventory(server_id):
+    with _inventory_resets_lock:
+        _inventory_resets.add(server_id)
+    changed.set()
+
+
+def consume_inventory_resets():
+    with _inventory_resets_lock:
+        resets = set(_inventory_resets)
+        _inventory_resets.clear()
+        return resets
 
 
 class ServerWorker:
@@ -121,3 +136,49 @@ class ServerWorkers:
         with self.lock:
             self.workers.clear()
             self.retired.clear()
+
+
+class ServerTaskWorkers:
+    """One dedicated task worker thread per active host; servers never queue behind each other."""
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.threads = set()
+        self.closed = False
+
+    def submit(self, server_id, fn, *args):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError('Task workers are shutting down')
+            thread = threading.Thread(
+                target=self._run,
+                args=(server_id, fn, args),
+                name='tasks-' + str(server_id),
+                daemon=True,
+            )
+            self.threads.add(thread)
+            try:
+                thread.start()
+            except Exception:
+                self.threads.discard(thread)
+                raise
+            return thread
+
+    def _run(self, server_id, fn, args):
+        try:
+            fn(*args)
+        except Exception:
+            logging.exception('Task worker failed for server %s', server_id)
+        finally:
+            with self.lock:
+                self.threads.discard(threading.current_thread())
+
+    def close(self, timeout=15):
+        with self.lock:
+            self.closed = True
+            threads = list(self.threads)
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)

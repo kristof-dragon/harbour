@@ -106,3 +106,113 @@ def test_scheduled_registry_checks_still_run_when_due(client,monkeypatch):
     monkeypatch.setattr(module,'refresh_inventory',refresh)
     module.poll_due();assert done.wait(1)
     assert calls==[('atlas',True)]
+
+
+def test_frequent_resource_polling_does_not_starve_scheduled_inventory_or_update_checks(client,monkeypatch):
+    now = time.time()
+    store.execute('UPDATE servers SET last_attempt=?,inventory_attempt=?,update_checked=?', (now, now, now))
+    # Simulate a server whose resource poll just ran (last_attempt=now) while Docker
+    # inventory is overdue (or NULL after restart/upgrade) and updates are past update_check_hours.
+    store.execute("UPDATE servers SET inventory_attempt=NULL,update_checked=? WHERE id='atlas'", (now - 7 * 3600,))
+    lock = module.resource_lock('atlas')
+    lock.acquire()
+    module.poll_resources(module.get_server('atlas'), lock)
+    assert time.time() - module.get_server('atlas')['last_attempt'] < 5
+    calls = []
+    done = threading.Event()
+    def refresh(id_, updates=False):
+        calls.append((id_, updates))
+        done.set()
+    monkeypatch.setattr(module, 'refresh_inventory', refresh)
+    module.poll_due()
+    assert done.wait(2)
+    assert calls == [('atlas', True)]
+    deadline = time.monotonic() + 2
+    while module.server_lock('atlas').locked() and time.monotonic() < deadline:
+        time.sleep(.01)
+    # Regular inventory refresh also runs independently of frequent resource polls.
+    store.execute("UPDATE servers SET last_attempt=?,inventory_attempt=?,update_checked=? WHERE id='atlas'",
+                  (time.time(), time.time() - 360, time.time()))
+    done.clear()
+    module.poll_due()
+    assert done.wait(2)
+    assert calls == [('atlas', True), ('atlas', False)]
+
+
+def test_scheduled_update_check_and_partial_retry_ignore_inventory_interval_and_backoff_on_error(client,monkeypatch):
+    now = time.time()
+    store.execute('UPDATE servers SET last_attempt=?,inventory_attempt=?,update_checked=?', (now, now, now))
+    store.execute("UPDATE servers SET inventory_seconds=3600,inventory_attempt=?,update_checked=? WHERE id='atlas'",
+                  (now - 10, now - 7 * 3600))
+    monkeypatch.setattr(store, 'DEMO', False)
+    initial_services = copy.deepcopy(json.loads(module.get_server('atlas')['snapshot'])['services'])
+    mode = {'state': 'partial'}
+    calls = []
+    done = threading.Event()
+    def request(server, payload):
+        calls.append((server['id'], payload['updates']))
+        services = copy.deepcopy(initial_services)
+        if mode['state'] == 'error':
+            done.set()
+            raise RuntimeError('Registry unreachable')
+        if mode['state'] == 'partial':
+            services[0]['update'] = {'status': 'unknown', 'error': 'Temporary 503', 'checked': time.time()}
+        done.set()
+        return {'services': services, 'docker': '29'}
+    monkeypatch.setattr(module.ssh, 'request', request)
+    def wait_idle():
+        deadline = time.monotonic() + 2
+        while module.server_lock('atlas').locked() and time.monotonic() < deadline:
+            time.sleep(.01)
+    # Overdue update check runs immediately even though inventory_seconds=3600 has not elapsed.
+    module.poll_due(); assert done.wait(2); wait_idle()
+    assert calls == [('atlas', True)]
+    assert json.loads(module.get_server('atlas')['snapshot']).get('update_retry_after', 0) > time.time()
+    # Before update_retry_after, poll_due does not retry.
+    done.clear(); module.poll_due(); time.sleep(.05)
+    assert len(calls) == 1
+    # Once update_retry_after arrives (15m after the partial check), poll_due retries even when inventory_seconds=3600.
+    snap = json.loads(module.get_server('atlas')['snapshot'])
+    snap['update_retry_after'] = time.time() - 1
+    store.execute("UPDATE servers SET snapshot=? WHERE id='atlas'", (json.dumps(snap),))
+    with module.scheduler_guard:
+        module.update_attempts['atlas'] = time.time() - 901
+    mode['state'] = 'error'
+    done.clear(); module.poll_due(); assert done.wait(2); wait_idle()
+    assert len(calls) == 2
+    # After a hard exception, poll_due backs off instead of hammering every tick.
+    done.clear(); module.poll_due(); time.sleep(.05)
+    assert len(calls) == 2
+    # Recovery clears update_retry_after and updates update_checked.
+    with module.scheduler_guard:
+        module.update_attempts['atlas'] = 0
+    mode['state'] = 'ok'
+    done.clear(); module.poll_due(); assert done.wait(2); wait_idle()
+    assert len(calls) == 3
+    refreshed = module.get_server('atlas')
+    assert refreshed['update_checked'] >= now
+    assert 'update_retry_after' not in json.loads(refreshed['snapshot'])
+
+
+def test_many_docker_hosts_run_scheduled_update_checks_in_parallel(client,monkeypatch):
+    for index in range(2):
+        source = module.get_server('atlas') | {'id': f'node-{index}', 'name': f'Node {index}'}
+        columns = ','.join(source)
+        store.execute(f"INSERT INTO servers ({columns}) VALUES ({','.join('?' for _ in source)})", tuple(source.values()))
+    hosts = ['atlas', 'luna', 'edge', 'backup', 'node-0', 'node-1']
+    store.execute('UPDATE servers SET update_checked=0,inventory_attempt=NULL')
+    entered = {host: threading.Event() for host in hosts}
+    release = threading.Event()
+    def refresh(id_, updates=False):
+        assert updates is True
+        entered[id_].set()
+        assert release.wait(5)
+    monkeypatch.setattr(module, 'refresh_inventory', refresh)
+    try:
+        module.poll_due()
+        assert all(event.wait(2) for event in entered.values())
+    finally:
+        release.set()
+    deadline = time.monotonic() + 2
+    while any(module.server_lock(h).locked() for h in hosts) and time.monotonic() < deadline:
+        time.sleep(.01)

@@ -178,7 +178,7 @@ def initialize():
             "resource_settings": "TEXT NOT NULL DEFAULT '{}'", "resource_catalog": "TEXT NOT NULL DEFAULT '{}'",
             "card_layout": "TEXT NOT NULL DEFAULT '{}'",
             "record_seconds": "INTEGER NOT NULL DEFAULT 60", "disk_seconds": "INTEGER NOT NULL DEFAULT 300",
-            "inventory_seconds": "INTEGER NOT NULL DEFAULT 300",
+            "inventory_seconds": "INTEGER NOT NULL DEFAULT 300", "inventory_attempt": "REAL",
             "volume_settings": "TEXT NOT NULL DEFAULT '{}'", "sort_order": "INTEGER NOT NULL DEFAULT 0"})
         old_sessions = add_columns("sessions", {"created": "REAL NOT NULL DEFAULT 0",
             "last_activity": "REAL NOT NULL DEFAULT 0", "address": "TEXT NOT NULL DEFAULT ''",
