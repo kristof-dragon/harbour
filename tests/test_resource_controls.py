@@ -69,6 +69,19 @@ def test_success_persists_and_verifies_limits_without_exposing_secrets(controlle
     assert control.handle(message)['operation']['status']=='succeeded'
 
 
+def test_apply_refuses_to_deploy_an_address_that_locks_browsers_out(controller):
+    control,running=controller
+    path=manager.start.ROOT/'.env';original=path.read_text()
+    path.write_text(original+'HARBOUR_ORIGIN=harbour-host:8484\n')
+    with pytest.raises(ValueError,match='Check HARBOUR_ORIGIN in .env'):
+        control.handle(request(control,write_interval_seconds=10))
+    assert control.operation is None and running['cfg']==settings()
+    path.write_text(original+'HARBOUR_ORIGIN=http://192.0.2.10:8484,http://harbour-host:8484\n')
+    control.handle(request(control,write_interval_seconds=10))
+    assert wait(control)['status']=='succeeded'
+    assert 'HARBOUR_ORIGIN=http://192.0.2.10:8484,http://harbour-host:8484' in path.read_text()
+
+
 def test_failed_start_restores_previous_settings_and_confirms_rollback(controller,monkeypatch):
     control,running=controller
     calls=[]

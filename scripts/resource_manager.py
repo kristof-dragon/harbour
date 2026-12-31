@@ -151,6 +151,12 @@ class Manager:
                     return dict(error='Resource settings changed elsewhere. Reload this panel before applying.', code=409)
                 if current['host_memory_mib'] and cfg['web_memory_mib'] + cfg['recorder_memory_mib'] > current['host_memory_mib'] - 128:
                     raise ValueError('Combined memory limits must leave at least 128 MiB for this host. Choose smaller limits.')
+                try:
+                    # Restarting applies the whole .env. An address start.py
+                    # refuses would lock every browser out, this page included.
+                    start.browser_addresses(start.read_env(start.ROOT / '.env')[1])
+                except RuntimeError as error:
+                    raise ValueError(str(error)) from None
                 self.operation = None
                 self.record(request_id=identity, status='applying', settings=cfg,
                             message='Saving settings and restarting Harbour…')

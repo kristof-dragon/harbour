@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from harbour import bootstrap, store
+from harbour import addresses, bootstrap, store
 from harbour.passwords import password_hash, password_ok
 from scripts import setup_env, start
 
@@ -84,11 +84,103 @@ def test_setup_hashes_secret_input_and_refuses_overwrite(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("value", ["http://harbour.test", "https://user:pass@harbour.test", "https://harbour.test/path", "https://harbour.test?query", "https://harbour.test:99999", "https://harbour.test/#fragment"])
 def test_invalid_proxy_origins(value):
     with pytest.raises(ValueError):
-        setup_env.origin(value)
+        setup_env.origins(value)
+
+
+def test_setup_accepts_several_https_origins():
+    assert setup_env.origins(" https://a.test/ ,https://b.test:8443,") == "https://a.test,https://b.test:8443"
+    for value in ("", " , ", "https://a.test,http://b.test", "https://a.test,b.test"):
+        with pytest.raises(ValueError):
+            setup_env.origins(value)
+
+
+@pytest.mark.parametrize(("typed", "sent"), [
+    ("http://a.test:80", "http://a.test"), ("https://a.test:443/", "https://a.test"), ("http://a.test:443", "http://a.test:443"),
+    ("HTTPS://A.Test", "https://a.test"), ("http://[2001:0DB8::0001]:8484", "http://[2001:db8::1]:8484"), ("http://a_b:8484", "http://a_b:8484"),
+    ("http://[::ffff:c000:201]:8484", "http://[::ffff:c000:201]:8484"), ("http://[::ffff:192.0.2.1]", "http://[::ffff:c000:201]"),
+    ("http://192.0.2.1:8484", "http://192.0.2.1:8484"), ("http://host9:8484", "http://host9:8484"), ("http://9.example", "http://9.example")])
+def test_addresses_become_what_browsers_send(typed, sent):
+    assert addresses.canonical(typed) == sent
+
+
+@pytest.mark.parametrize("value", ["http://a:", "http://a:0", "http://a:abc", "http://2001:db8::1", "http://[bad]", "http://a b", "ftp://a", "http://", "",
+    "http://192.0.2.300:8484", "http://192.000.002.010", "http://192.0.2", "http://1234"])
+def test_unusable_addresses(value):
+    with pytest.raises(ValueError):
+        addresses.canonical(value)
+
+
+def test_setup_wizard_omits_the_default_port(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup_env, "ROOT", tmp_path)
+    answers = iter(["3", "admin", "80"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    monkeypatch.setattr(setup_env.getpass, "getpass", lambda _: "an-example-long-password")
+    setup_env.main()
+    assert start.read_env(tmp_path / ".env")[1]["HARBOUR_ORIGIN"] == "http://localhost"
+
+
+def test_env_errors_name_the_setting_but_never_its_value(seed):
+    path = start.ROOT / ".env"; original = path.read_text()
+    for line, name in (("HARBOUR_ORIGIN=http://a:8484, http://b:8484", "HARBOUR_ORIGIN"), ('HARBOUR_ORIGIN="http://a"', "HARBOUR_ORIGIN"),
+                       ("HARBOUR_SECRET=private value", "HARBOUR_SECRET")):
+        path.write_text(original + line + "\n")
+        with pytest.raises(RuntimeError, match="Check " + name + " for spaces, quotes") as error:
+            start.read_env(path)
+        assert "private" not in str(error.value) and "http" not in str(error.value)
+    # The rest of a wrapped secret can look like a name of its own.
+    for line in ("no equals sign", "ABCDEF123= rest"):
+        path.write_text(original + line + "\n")
+        with pytest.raises(RuntimeError, match="setup_env.py.$"):
+            start.read_env(path)
+
+
+def started(seed, monkeypatch, capsys, **changes):
+    path = start.ROOT / ".env"; path.unlink()
+    setup_env.write_env(path, {**seed, "FIRST_RUN": "False", **changes})
+    calls = []
+    def compose(*args, **kwargs):
+        calls.append(args)
+        return "0.0.0.0:8080\n" if args[0] == "port" else '{"clean":true}'
+    monkeypatch.setattr(start, "compose", compose)
+    try:
+        start.start()
+    finally:
+        started.calls = calls
+    return capsys.readouterr().out
+
+
+def test_start_lists_every_browser_address(seed, monkeypatch, capsys):
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="http://192.0.2.10:8484,http://harbour-host:8484")
+    assert "Open http://192.0.2.10:8484 or http://harbour-host:8484." in out and "SECURE_COOKIE" not in out
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="https://harbour.test,http://harbour-host:8484", HARBOUR_SECURE_COOKIE="true")
+    assert "will not stay signed in" in out
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="https://harbour.test", HARBOUR_SECURE_COOKIE="true")
+    assert "will not stay signed in" not in out
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="http://localhost:8080,http://127.0.0.1:8080,http://[::1]", HARBOUR_SECURE_COOKIE="true")
+    assert "will not stay signed in" not in out
+    for remote in ("http://localhost.example", "http://127.0.0.10"):
+        assert "will not stay signed in" in started(seed, monkeypatch, capsys, HARBOUR_ORIGIN=remote, HARBOUR_SECURE_COOKIE="true")
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="HTTPS://Harbour.test:443/,http://[2001:0db8::1]:80,")
+    assert "Open https://harbour.test or http://[2001:db8::1]." in out
+    for changes in ({}, {"HARBOUR_ORIGIN": ""}):
+        assert "Open your configured origin." in started(seed, monkeypatch, capsys, **changes)
+
+
+@pytest.mark.parametrize("value", ["harbour-host:8484", "http://harbour-host:8484/path", "http://a:8484,harbour-host:8484", "*", "http://*:8484", ",", ",,"])
+def test_start_refuses_a_mistyped_address_before_touching_docker(seed, monkeypatch, capsys, value):
+    with pytest.raises(RuntimeError, match="Check HARBOUR_ORIGIN in .env"):
+        started(seed, monkeypatch, capsys, HARBOUR_ORIGIN=value)
+    assert started.calls == []
+
+
+def test_start_says_which_address_is_wrong_without_repeating_it(seed, monkeypatch, capsys):
+    with pytest.raises(RuntimeError, match=r"Address 2: .*\. Separate several") as error:
+        started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="http://a:8484,http://user:hidden@b:8484")
+    assert "hidden" not in str(error.value)
 
 
 def test_proxy_and_bind_validation():
-    assert setup_env.origin("https://harbour.test:8443/") == "https://harbour.test:8443"
+    assert setup_env.origins("https://harbour.test:8443/") == "https://harbour.test:8443"
     assert setup_env.proxies("192.0.2.200,2001:db8::200") == "192.0.2.200/32,2001:db8::200/128"
     for value in ("0.0.0.0/0", "::/0", "", "not-an-address"):
         with pytest.raises(ValueError):

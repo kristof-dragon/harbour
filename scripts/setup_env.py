@@ -7,10 +7,10 @@ from pathlib import Path
 import re
 import secrets
 import sys
-from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from harbour.addresses import canonical, listed
 from harbour.passwords import password_hash
 
 
@@ -20,16 +20,11 @@ def username(value):
     return value
 
 
-def origin(value, https=True):
-    parsed = urlsplit(value)
-    if (parsed.scheme != ("https" if https else "http") or not parsed.hostname
-            or parsed.username or parsed.password or parsed.path not in ("", "/")
-            or parsed.query or parsed.fragment or any(c.isspace() for c in value)
-            or not re.fullmatch(r"[A-Za-z0-9.:/\[\]_-]+", value)):
-        raise ValueError("Enter an exact %s origin, with no path, query or credentials." % ("HTTPS" if https else "HTTP"))
-    if parsed.port is not None and not 1 <= parsed.port <= 65535:
-        raise ValueError("Port must be between 1 and 65535.")
-    return value.rstrip("/")
+def origins(value):
+    found = listed(value)
+    if any(not address.startswith("https:") for address in found):
+        raise ValueError("Use https:// for every address.")
+    return ",".join(found)
 
 
 def proxies(value):
@@ -140,11 +135,11 @@ def main():
     values["HARBOUR_PORT"] = ask("Externally published host port", "8080", port)
     values["HARBOUR_BIND_ADDRESS"] = "127.0.0.1"
     if mode == "3":
-        values["HARBOUR_ORIGIN"] = "http://localhost:" + values["HARBOUR_PORT"]
+        values["HARBOUR_ORIGIN"] = canonical("http://localhost:" + values["HARBOUR_PORT"])
         values["HARBOUR_SECURE_COOKIE"] = "false"
         values["HARBOUR_TRUSTED_PROXIES"] = ""
     else:
-        values["HARBOUR_ORIGIN"] = ask("Public-facing internal HTTPS origin (e.g. https://harbour.home.example)", validate=origin)
+        values["HARBOUR_ORIGIN"] = ask("Public-facing internal HTTPS origin (e.g. https://harbour.home.example; separate several with commas)", validate=origins)
         values["HARBOUR_SECURE_COOKIE"] = "true"
         print("Use NPM's IP as seen by Harbour; preferably a fixed IP on a dedicated proxy network.")
         values["HARBOUR_TRUSTED_PROXIES"] = ask("Trusted proxy IP(s) or dedicated CIDR(s), comma-separated", validate=proxies)

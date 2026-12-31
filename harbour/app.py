@@ -554,9 +554,9 @@ async def validation_error(request, exc):
 @app.middleware("http")
 async def security(request, call_next):
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
-        expected = os.environ.get("HARBOUR_ORIGIN") or str(request.base_url).rstrip("/")
+        expected = auth.allowed_origins()
         origin = request.headers.get("origin")
-        if origin and origin != expected:
+        if origin and origin not in ([str(request.base_url).rstrip("/")] if expected is None else expected):
             return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
         if request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
