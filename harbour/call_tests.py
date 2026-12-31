@@ -189,23 +189,35 @@ class ScheduleInput(BaseModel):
         return self
 
 
+def require_endpoint(test):
+    from . import call_endpoint
+    endpoint = call_endpoint.saved(test.endpoint_id)
+    if not endpoint['deployed'] or endpoint['endpoint'] != test.endpoint or endpoint['port'] != test.port:
+        raise HTTPException(400, 'Choose a confirmed remote endpoint with matching traffic ports')
+
+
 def write_schedule(id_, body, schedule_id=None):
     from . import call_endpoint
     network.host(id_)
     if store.DEMO:
         raise HTTPException(400, 'Scheduled tests are disabled in demo mode')
-    endpoint = call_endpoint.saved(body.test.endpoint_id)
-    if body.enabled and (not endpoint['deployed'] or endpoint['endpoint'] != body.test.endpoint or endpoint['port'] != body.test.port):
-        raise HTTPException(400, 'Choose a confirmed remote endpoint with matching traffic ports')
     with guard:
+        # Checked under the guard: releasing an endpoint pauses its schedules
+        # under the same guard, so none can be saved against a released one.
+        if body.enabled:
+            require_endpoint(body.test)
+        else:
+            call_endpoint.saved(body.test.endpoint_id)
         previous = require_schedule(id_, schedule_id) if schedule_id else None
         interval = body.interval_minutes * 60
         next_run = (body.first_run if body.first_run is not None else
                     previous['next_run'] if previous and previous['enabled'] and previous['interval_seconds'] == interval
                     else time.time() + interval) if body.enabled else None
         if previous:
-            store.execute("""UPDATE call_test_schedules SET name=?,config=?,enabled=?,interval_seconds=?,next_run=?
-                WHERE id=? AND server_id=?""", (body.name, body.test.model_dump_json(), int(body.enabled), interval, next_run, schedule_id, id_))
+            store.execute("""UPDATE call_test_schedules SET name=?,config=?,enabled=?,interval_seconds=?,next_run=?,
+                last_outcome=CASE WHEN ? AND last_outcome=? THEN NULL ELSE last_outcome END
+                WHERE id=? AND server_id=?""", (body.name, body.test.model_dump_json(), int(body.enabled), interval, next_run,
+                                               int(body.enabled), call_endpoint.RELEASED, schedule_id, id_))
         else:
             schedule_id = uuid.uuid4().hex
             store.execute("""INSERT INTO call_test_schedules(id,server_id,name,config,enabled,interval_seconds,next_run)
@@ -437,9 +449,7 @@ def start_test(id_, body, source='manual', shutdown=None, schedule_row=None):
     config = body.model_dump()
     if body.endpoint_id:
         from . import call_endpoint
-        endpoint = call_endpoint.saved(body.endpoint_id)
-        if not endpoint['deployed'] or endpoint['endpoint'] != body.endpoint or endpoint['port'] != body.port:
-            raise HTTPException(400, 'Choose a confirmed remote endpoint with matching traffic ports')
+        require_endpoint(body)
         remote_status = call_endpoint.status(body.endpoint_id)
         config['remote_live'] = remote_status.get('live_metrics') is True
         if body.duration > remote_status.get('max_duration', 300):
@@ -455,6 +465,11 @@ def start_test(id_, body, source='manual', shutdown=None, schedule_row=None):
     with guard:
         if shutdown and shutdown.is_set():
             raise HTTPException(409, 'Harbour is shutting down')
+        if body.endpoint_id:
+            # A removal or redeployment may have begun since the checks above.
+            require_endpoint(body)
+            if call_endpoint.changing(body.endpoint):
+                raise HTTPException(409, 'The remote endpoint is being changed. Retry when that finishes.')
         with store.db() as con:
             con.execute('BEGIN IMMEDIATE')
             if con.execute("SELECT 1 FROM network_call_tests WHERE status='running'").fetchone():

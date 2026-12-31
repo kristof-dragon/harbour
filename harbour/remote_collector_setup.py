@@ -142,6 +142,36 @@ def run_installer(command, stream, elevate=True):
         process.stdin.close(); process.stdout.close()
 
 
+def discard(archive, folder, files):
+    """Removal leaves none of its own upload behind. Failures here change no outcome."""
+    try:
+        for name in (*files, 'endpoint.json'):
+            (folder / name).unlink(missing_ok=True)
+        folder.rmdir()
+        archive.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def remove_endpoint(config, stream, archive, folder):
+    target = folder / 'endpoint.json'
+    target.write_text(json.dumps(config['endpoint']))
+    command = [sys.executable, '-I', '-S', '-u', str(folder / config['installer']), '--reader', config['reader'], '--remove']
+    if config.get('keep_logs'):
+        command.append('--keep-logs')
+    output('Removal command: ' + shlex.join(command) + '\n')
+    try:
+        code = run_installer(command, stream, elevate=False)
+    finally:
+        discard(archive, folder, config['files'])
+    state = {0: 'removed', 3: 'absent', 4: 'refused'}.get(code, 'failed')
+    emit('result', ok=state == 'removed', state=state, message={
+        'removed': 'Endpoint removed from the host.',
+        'absent': 'No installed endpoint was found for this account.',
+        'refused': 'Removal was refused before anything changed. Review the output for the reason.',
+        'failed': 'Removal stopped with status ' + str(code) + '. Review the output, then retry.'}[state])
+
+
 def main():
     if sys.version_info < (3, 9) or sys.platform not in ('linux', 'darwin'):
         raise RuntimeError('Python 3.9+ on Linux or macOS is required')
@@ -154,6 +184,8 @@ def main():
                 raise RuntimeError('The remote call endpoint requires a Linux Docker host')
             if Path('/etc/openwrt_release').exists():
                 raise RuntimeError('OpenWrt remains read-only; choose a separate Linux Docker host')
+            if config['action'] == 'remove':
+                return remove_endpoint(config, stream, archive, folder)
             target = folder / 'endpoint.json'
             target.write_text(json.dumps(config['endpoint']))
             target.chmod(0o600)

@@ -16,7 +16,7 @@ function callTestContent(s,data){
     const note=final?'Final receiver summary':stale?'Readings stale':available?'Latest receiver interval':direction==='upload'&&running&&!running.config.remote_live?'Redeploy endpoint for live upload loss/jitter':running?.phase==='loading'?'Waiting for receiver readings':'Waiting for load';
     return `<article class="probe-card" data-key="live-${direction}"><div class="compact-heading"><h4>${direction==='upload'?'Upload':'Download'}</h4><small data-key="live-note">${e(note)}${!values&&senderFresh?' · sender rate':''}</small></div><div class="call-live-values"><span>Throughput <b data-key="bitrate">${networkNumber(rate==null?null:rate/1e6,2)} Mbps</b></span><span>Loss <b data-key="loss">${networkNumber(values?.lost_percent,2)}%</b></span><span>Jitter <b data-key="jitter">${networkNumber(values?.jitter_ms,2)} ms</b></span></div></article>`;
   };
-  return `<div class="between compact-section-heading" data-key="call-actions"><div class="compact-heading"><h3>Call tests</h3>${help('Call tests','Fixed-rate UDP approximations for FaceTime, Teams and Zoom, from Harbour to your endpoint. These are not real calls or video-quality scores. One test runs at a time; due schedules wait their turn without replaying missed intervals.')}</div><div class="endpoint-controls" data-key="endpoint-actions">${admin()?button('endpoint-setup','Deploy endpoint','','small')+button('install-artifacts','Saved installs','','small'):''}${button('endpoint-logs','Remote logs','download','small')}${admin()?button('call-schedule','Add recurring test','','small')+button('call-test-configure','Run test','activity','small',`data-server="${e(s.id)}" ${running?'disabled':''}`):''}</div></div>
+  return `<div class="between compact-section-heading" data-key="call-actions"><div class="compact-heading"><h3>Call tests</h3>${help('Call tests','Fixed-rate UDP approximations for FaceTime, Teams and Zoom, from Harbour to your endpoint. These are not real calls or video-quality scores. One test runs at a time; due schedules wait their turn without replaying missed intervals.')}</div><div class="endpoint-controls" data-key="endpoint-actions">${admin()?button('endpoint-setup','Endpoints','','small')+button('install-artifacts','Saved installs','','small'):''}${button('endpoint-logs','Remote logs','download','small')}${admin()?button('call-schedule','Add recurring test','','small')+button('call-test-configure','Run test','activity','small',`data-server="${e(s.id)}" ${running?'disabled':''}`):''}</div></div>
     <p class="form-error" data-key="call-error" role="status">${e(v.callError||'')}</p>
     <section class="call-live" data-key="call-live" ${running?'':'hidden'}><div class="between"><div class="compact-heading"><h3>Running · <span data-key="live-profile">${e(running?.config.profile_snapshot?.name||'')}</span></h3><span class="hint" data-key="live-phase">${e(running?.phase||'')} · ${running?Math.floor((Date.now()/1000-running.created)/60):0}m elapsed</span>${help('Live test readings','Updates every 5 seconds. Receiver loss and jitter are provisional until the test finishes. Throughput may come from the sender while receiver readings are unavailable.')}</div>${admin()?button('call-test-stop','Stop test','','small',`data-server="${e(s.id)}" data-test="${e(running?.id||'')}"`):''}</div><div class="probe-cards">${liveRow('upload')}${liveRow('download')}</div>${running?.live?.remote_error?`<p class="form-error" data-key="live-warning">${e(running.live.remote_error)}</p>`:''}</section>
     <section data-key="schedules"><h3>Recurring tests</h3><div class="network-table"><table data-table="call-schedules" class="call-schedules"><thead><tr><th>Name / profile</th><th>Timing</th><th data-type="date">Last run</th><th>Controls</th></tr></thead><tbody>${schedules.map(row=>`<tr data-key="schedule:${e(row.id)}"><td><b>${e(row.name)}</b><br>${e(data.profiles.find(p=>p.id===row.config.profile)?.name||row.config.profile)}</td><td data-value="${row.interval_seconds}">${row.config.duration/60} minute load · every ${row.interval_seconds/60} minutes<br>${row.enabled?'Next: '+e(when(row.next_run)):'Paused'}</td><td data-value="${e(row.last_run??'')}">${e(row.last_status||'Not run yet')}<br><small>${e(row.last_outcome||'')} · ${e(when(row.last_run))}</small></td><td><div class="collector-actions">${controls(row)}${button('call-schedule-results','Results','','small',`data-id="${e(row.id)}"`)}</div></td></tr>`).join('')||'<tr data-key="no-schedules"><td colspan="4">No recurring tests.</td></tr>'}</tbody></table></div></section>
@@ -127,11 +127,16 @@ document.addEventListener('submit',async event=>{
   }catch(error){if(form.isConnected){formError(error.message);submit.disabled=false;}}
 });
 
+function endpointRow(x,serverId){
+  const attrs=`data-endpoint="${e(x.id)}" data-server="${e(serverId)}"`;
+  return `<div class="between endpoint-row"><div><b>${e(x.endpoint)}</b><br><small>Traffic ${x.port}–${x.port+1} · logs ${x.http_port}${x.recurring_tests?` · ${count(x.recurring_tests,'recurring test')}`:''}</small></div><div class="collector-actions"><span class="tag ${x.deployed?'green':''}">${x.deployed?'Installed':'Awaiting confirmation'}</span>${x.deployed?'':button('endpoint-check','Check connection','','small',`${attrs} aria-label="Check connection to ${e(x.endpoint)}"`)}${button('endpoint-remove','Remove','','ghost small',`${attrs} aria-label="Remove ${e(x.endpoint)}"`)}</div></div>`;
+}
 async function endpointSetup(server=current()){
   const endpoints=(await api('/call-endpoints')).endpoints;
   const randomPort=()=>20000+crypto.getRandomValues(new Uint32Array(1))[0]%40000;
-  modal('Remote call flow test',`<form id="endpoint-form" autocomplete="off" data-server="${e(server?.id||'')}">
-    <p>Deploy your remote endpoint, then choose a call profile.</p>
+  modal('Remote endpoints',`${endpoints.length?`<h3>Installed</h3>${endpoints.map(x=>endpointRow(x,server?.id||'')).join('')}`:''}
+    <form id="endpoint-form" autocomplete="off" data-server="${e(server?.id||'')}">
+    <h3 class="endpoint-deploy-heading">Deploy a new endpoint</h3>
     <div class="form-grid"><label>Remote IP<input name="endpoint" placeholder="IPv4 or IPv6 address" required></label>
     <label>SSH username<input name="username" value="root" autocomplete="off" required></label>
     <label>SSH password<input name="password" type="password" autocomplete="new-password" maxlength="1024" required></label>
@@ -148,7 +153,6 @@ async function endpointSetup(server=current()){
     <p class="hint">Installs in ~/harbour-c-remote. Remote logs stay in logs/YY-MM-DD (UTC).</p>
     <div class="form-error" role="alert"></div><div class="form-actions"><button type="submit" class="primary">Deploy</button></div>
     </form>
-    ${endpoints.filter(x=>!x.deployed).map(x=>`<div class="between"><span>${e(x.endpoint)} · awaiting confirmation</span>${button('endpoint-check','Check connection','','small',`data-endpoint="${e(x.id)}" data-server="${e(server?.id||'')}"`)}</div>`).join('')}
     ${button('install-artifacts','Saved installs','','small')}
     <section id="endpoint-progress" hidden class="collector-setup" data-kind="call-endpoint">${collectorProgress('Remote endpoint setup output')}<div class="endpoint-continue" hidden>${button('endpoint-continue','Continue to call test','','primary',`data-server="${e(server?.id||'')}"`)}</div></section>`);
 }
@@ -161,6 +165,8 @@ document.addEventListener('submit',async event=>{
   form.querySelector('.form-error').textContent='';
   form.querySelectorAll('input').forEach(el=>el.disabled=true);
   form.querySelector('details').open=false;
+  // Opening another dialog stops this deployment, so rule out a stray click.
+  const rowButtons=[...document.querySelectorAll('.endpoint-row button')];rowButtons.forEach(el=>el.disabled=true);
   const root=$('#endpoint-progress');
   try{
     const result=await pushCollector(root,'install',{url:'/api/call-endpoints/deploy',body});
@@ -169,7 +175,7 @@ document.addEventListener('submit',async event=>{
       root.querySelector('.endpoint-continue').hidden=false;
     }
   }catch(error){if(form.isConnected)form.querySelector('.form-error').textContent=error.message;}
-  finally{delete body.password;if(form.isConnected){submit.disabled=form.dataset.deployed==='true';form.querySelectorAll('input').forEach(el=>el.disabled=submit.disabled);}}
+  finally{delete body.password;rowButtons.forEach(el=>el.disabled=false);if(form.isConnected){submit.disabled=form.dataset.deployed==='true';form.querySelectorAll('input').forEach(el=>el.disabled=submit.disabled);}}
 });
 document.addEventListener('click',async event=>{
   const el=event.target.closest('[data-action=endpoint-continue]');if(!el)return;
@@ -185,9 +191,65 @@ document.addEventListener('click',async event=>{
     if(server&&el.isConnected)await callTestForm(server);
   }catch(error){toast(error.message,true);}finally{if(el.isConnected)el.disabled=false;}
 });
+async function endpointRemove(id,serverId=''){
+  const x=await api('/call-endpoints/'+encodeURIComponent(id)+'/removal');
+  modal('Remove remote endpoint',`<form id="endpoint-remove-form" autocomplete="off" data-endpoint="${e(id)}" data-server="${e(serverId)}">
+    <p class="endpoint-copy">Stops the call test service on <b>${e(x.endpoint)}</b>, deletes its files there, then removes the endpoint from Harbour.</p>
+    ${x.running?'<p class="form-error">A call test is using this endpoint. Stop it first.</p>':''}
+    <div class="info-box endpoint-impact endpoint-copy"><p><b>Removed on the host</b><br>Container, network and image, ~/harbour-c-remote, and leftover upload files from earlier installs.</p>
+    ${x.schedules.length?`<p><b>Paused in Harbour</b><br>Recurring tests: ${x.schedules.map(e).join(', ')}.</p>`:''}
+    <p><b>Kept in Harbour</b><br>Test results, reports and Saved installs.</p></div>
+    <div class="form-grid"><label>SSH username<input name="username" value="${e(x.username)}" autocomplete="off" required></label>
+    <label>SSH password<input name="password" type="password" autocomplete="new-password" maxlength="1024" required></label></div>
+    <p class="hint">Use the account that installed it. The password is used once and discarded.</p>
+    <details><summary>SSH port &amp; host identity</summary><div class="form-grid">
+      <label>SSH port<input name="ssh_port" type="number" min="1" max="65535" value="${x.ssh_port}" required></label>
+      <label>SSH fingerprint<input name="fingerprint" value="${e(x.fingerprint)}" placeholder="SHA256:…"></label></div>
+      <p class="hint">${x.fingerprint?'From the last install. If the host key has changed, enter the new fingerprint.':'Without a fingerprint, Harbour discovers and pins the host key for this connection.'}</p></details>
+    <label class="check-line"><input name="keep_logs" type="checkbox">Keep a copy of the remote logs on the host</label>
+    <p class="hint">If a recent test says its evidence is incomplete, collect it from Analysis before removing.</p>
+    <div class="form-error" role="alert"></div><div class="form-actions endpoint-remove-actions">${button('endpoint-forget','Remove from Harbour only','','ghost small',`data-endpoint="${e(id)}" data-server="${e(serverId)}" data-address="${e(x.endpoint)}" data-schedules="${x.schedules.length}"`)}<span class="flex">${button('close','Cancel','','ghost')}<button type="submit" class="danger">${icon('trash')}Remove endpoint</button></span></div></form>
+    <section id="endpoint-progress" hidden class="collector-setup" data-kind="call-endpoint">${collectorProgress('Remote endpoint removal output','Stop removal')}<div class="endpoint-continue" hidden>${button('endpoint-setup','Back to endpoints','','primary')}</div></section>`);
+}
+document.addEventListener('submit',async event=>{
+  const form=event.target;if(form.id!=='endpoint-remove-form')return;event.preventDefault();
+  const submit=form.querySelector('[type=submit]');if(submit.disabled)return;
+  const body={username:form.elements.username.value.trim(),ssh_port:Number(form.elements.ssh_port.value),fingerprint:form.elements.fingerprint.value.trim(),keep_logs:form.elements.keep_logs.checked,password:form.elements.password.value};
+  form.elements.password.value='';markFormSaved(form);form.querySelector('.form-error[role=alert]').textContent='';
+  const controls=[...form.querySelectorAll('input,button')];controls.forEach(el=>el.disabled=true);form.querySelector('details').open=false;
+  const root=$('#endpoint-progress');let removed=false;
+  try{
+    const result=await pushCollector(root,'remove',{url:'/api/call-endpoints/'+encodeURIComponent(form.dataset.endpoint)+'/remove',body});
+    removed=Boolean(result?.ok);
+    if(removed){
+      if(form.isConnected){form.querySelector('.form-actions').hidden=true;root.querySelector('.endpoint-continue').hidden=false;}
+      if(current()?.id===form.dataset.server)await refreshCallTests(current(),true);
+    }
+  }catch(error){if(form.isConnected)form.querySelector('.form-error[role=alert]').textContent=error.message;}
+  finally{delete body.password;if(form.isConnected&&!removed)controls.forEach(el=>el.disabled=false);}
+});
+document.addEventListener('click',async event=>{
+  const el=event.target.closest('[data-action]'),action=el?.dataset.action;
+  if(!['endpoint-remove','endpoint-forget','endpoint-forget-confirm'].includes(action))return;
+  const attrs=`data-endpoint="${e(el.dataset.endpoint)}" data-server="${e(el.dataset.server)}"`;
+  try{
+    if(action==='endpoint-remove'){el.disabled=true;await endpointRemove(el.dataset.endpoint,el.dataset.server);}
+    if(action==='endpoint-forget'){
+      const paused=Number(el.dataset.schedules);
+      modal('Remove from Harbour only',`<p class="endpoint-copy">Removes <b>${e(el.dataset.address)}</b> from Harbour${paused?` and pauses its ${count(paused,'recurring test')}`:''}. Nothing is changed on the host: if the service is still running there, it keeps running and its ports stay open.</p><p>Use this when the host is gone or the endpoint was already removed.</p><div class="form-error" role="alert"></div><div class="form-actions">${button('close','Cancel','','ghost')}${button('endpoint-forget-confirm','Remove from Harbour','','danger',attrs)}</div>`);
+    }
+    if(action==='endpoint-forget-confirm'){
+      el.disabled=true;
+      const result=await api('/call-endpoints/'+encodeURIComponent(el.dataset.endpoint),'DELETE');
+      closeOverlay(true);toast('Endpoint removed from Harbour'+(result.paused?` · ${count(result.paused,'recurring test')} paused`:''));
+      if(current()?.id===el.dataset.server)await refreshCallTests(current(),true);
+    }
+  }catch(error){if(action==='endpoint-forget-confirm'&&el.isConnected)formError(error.message);else toast(error.message,true);}
+  finally{if(el.isConnected)el.disabled=false;}
+});
 async function endpointLogs(){
   const endpoints=(await api('/call-endpoints')).endpoints;
-  modal('Remote endpoint logs',`<div id="remote-log-browser">${endpoints.length?`<div class="form-grid"><label>Endpoint<select id="remote-log-host">${endpoints.map(x=>`<option value="${e(x.id)}">${e(state.data.servers.find(s=>s.id===x.id)?.name||x.endpoint)} · ${e(x.endpoint)}:${x.http_port}</option>`).join('')}</select></label><label>Day (UTC)<select id="remote-log-day"></select></label></div>${button('remote-logs-refresh','Refresh','','small')}<p class="hint">Fetched over token-authenticated HTTP. SSH is not used.</p><p class="form-error" role="alert"></p><div class="remote-log-list" role="status"></div>`:'<p>No remote endpoints configured. Use Deploy remote endpoint to set one up.</p>'}</div>`);
+  modal('Remote endpoint logs',`<div id="remote-log-browser">${endpoints.length?`<div class="form-grid"><label>Endpoint<select id="remote-log-host">${endpoints.map(x=>`<option value="${e(x.id)}">${e(state.data.servers.find(s=>s.id===x.id)?.name||x.endpoint)} · ${e(x.endpoint)}:${x.http_port}</option>`).join('')}</select></label><label>Day (UTC)<select id="remote-log-day"></select></label></div>${button('remote-logs-refresh','Refresh','','small')}<p class="hint">Fetched over token-authenticated HTTP. SSH is not used.</p><p class="form-error" role="alert"></p><div class="remote-log-list" role="status"></div>`:'<p>No remote endpoints configured. Use Endpoints to set one up.</p>'}</div>`);
   if(endpoints.length){const root=$('#remote-log-browser');root.querySelector('#remote-log-host').addEventListener('change',()=>loadEndpointLogs(root));root.querySelector('#remote-log-day').addEventListener('change',()=>loadEndpointLogs(root,true));root.querySelector('[data-action=remote-logs-refresh]').addEventListener('click',()=>loadEndpointLogs(root));await loadEndpointLogs(root);}
 }
 async function loadEndpointLogs(root,filesOnly=false){

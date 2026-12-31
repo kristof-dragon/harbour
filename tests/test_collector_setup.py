@@ -201,34 +201,8 @@ def test_cancel_while_waiting_for_password_releases_host(client, monkeypatch):
     assert not setup.operations and not module.server_lock('atlas').locked()
 
 
-@pytest.mark.parametrize(('kind','action'), [(k,a) for k in ('resources','logins') for a in ('push','extract','install')] + [('call-endpoint','install')])
-def test_full_bootstrap_protocol_in_subprocess(client, tmp_path, monkeypatch, action, kind):
-    """Run the exact remote bootstrap and byte protocol; stub only SSH and sudo."""
-    monkeypatch.setattr(store, 'DEMO', False)
-    if kind == 'call-endpoint':
-        assert client.put('/api/servers/atlas/call-endpoint', json={'endpoint':'192.0.2.10'}).status_code == 200
-    home = tmp_path / 'home'; home.mkdir()
-    fake_sudo = tmp_path / 'fixture-sudo'
-    fake_sudo.write_text('#!' + sys.executable + '\nimport sys\n'
-                        "sys.stdout.write(sys.argv[sys.argv.index('-p')+1]);sys.stdout.flush()\n"
-                        "assert sys.stdin.readline() == 'one-time password\\n'\n"
-                        "print('Fixture service started')\n")
-    fake_sudo.chmod(0o700)
-    original = Path.read_bytes
-    def source(path):
-        data = original(path)
-        if kind == 'call-endpoint' and path.name == 'call_endpoint_install.py':
-            return b"print('Fixture service started')\n"
-        if path.name == 'remote_collector_setup.py':
-            injection = ("from types import SimpleNamespace\n"
-                         "pwd.getpwuid=lambda _: SimpleNamespace(pw_dir=" + repr(str(home)) + ")\n"
-                         "shutil.which=lambda _: " + repr(str(fake_sudo)) + "\n"
-                         "os.geteuid=lambda: 1000\n")
-            if kind == 'call-endpoint':
-                injection += "sys.platform='linux'\n"
-            data = data.replace(b"if __name__ == '__main__':", injection.encode() + b"\nif __name__ == '__main__':")
-        return data
-    monkeypatch.setattr(Path, 'read_bytes', source)
+def local_ssh(monkeypatch):
+    """Run exec_command locally over real pipes. Returns the ids of opened connections."""
     processes, connections = [], []
     class Channel:
         def __init__(self, process):
@@ -263,6 +237,38 @@ def test_full_bootstrap_protocol_in_subprocess(client, tmp_path, monkeypatch, ac
         connections.append(server['id']); client = Client(); cancel.bind(client.close); return client
     monkeypatch.setattr(ssh, 'connect', connect)
     monkeypatch.setattr(ssh, 'stored_key', lambda _: 'fixture-key')
+    return connections
+
+
+@pytest.mark.parametrize(('kind','action'), [(k,a) for k in ('resources','logins') for a in ('push','extract','install')] + [('call-endpoint','install')])
+def test_full_bootstrap_protocol_in_subprocess(client, tmp_path, monkeypatch, action, kind):
+    """Run the exact remote bootstrap and byte protocol; stub only SSH and sudo."""
+    monkeypatch.setattr(store, 'DEMO', False)
+    if kind == 'call-endpoint':
+        assert client.put('/api/servers/atlas/call-endpoint', json={'endpoint':'192.0.2.10'}).status_code == 200
+    home = tmp_path / 'home'; home.mkdir()
+    fake_sudo = tmp_path / 'fixture-sudo'
+    fake_sudo.write_text('#!' + sys.executable + '\nimport sys\n'
+                        "sys.stdout.write(sys.argv[sys.argv.index('-p')+1]);sys.stdout.flush()\n"
+                        "assert sys.stdin.readline() == 'one-time password\\n'\n"
+                        "print('Fixture service started')\n")
+    fake_sudo.chmod(0o700)
+    original = Path.read_bytes
+    def source(path):
+        data = original(path)
+        if kind == 'call-endpoint' and path.name == 'call_endpoint_install.py':
+            return b"print('Fixture service started')\n"
+        if path.name == 'remote_collector_setup.py':
+            injection = ("from types import SimpleNamespace\n"
+                         "pwd.getpwuid=lambda _: SimpleNamespace(pw_dir=" + repr(str(home)) + ")\n"
+                         "shutil.which=lambda _: " + repr(str(fake_sudo)) + "\n"
+                         "os.geteuid=lambda: 1000\n")
+            if kind == 'call-endpoint':
+                injection += "sys.platform='linux'\n"
+            data = data.replace(b"if __name__ == '__main__':", injection.encode() + b"\nif __name__ == '__main__':")
+        return data
+    monkeypatch.setattr(Path, 'read_bytes', source)
+    connections = local_ssh(monkeypatch)
     def password(_):
         assert kind != 'call-endpoint', 'Docker deployment must never ask for sudo'
         return 'one-time password'
@@ -282,6 +288,42 @@ def test_full_bootstrap_protocol_in_subprocess(client, tmp_path, monkeypatch, ac
         assert not (Path(result['directory']) / 'endpoint.json').exists()
         from harbour import call_endpoint
         assert call_endpoint.saved('atlas', True)['token'] not in str(events)
+
+
+@pytest.mark.parametrize(('code','state'), [(0,'removed'), (3,'absent'), (4,'refused'), (1,'failed')])
+@pytest.mark.parametrize('keep', [False, True])
+def test_removal_bootstrap_protocol_leaves_no_upload(client, tmp_path, monkeypatch, code, state, keep):
+    """A removal must never run the installer in install mode, whatever the host reports."""
+    from harbour import call_endpoint
+    monkeypatch.setattr(store, 'DEMO', False)
+    assert client.put('/api/servers/atlas/call-endpoint', json={'endpoint':'192.0.2.10'}).status_code == 200
+    call_endpoint.set_deployed('atlas', True)
+    home = tmp_path / 'home'; home.mkdir()
+    original = Path.read_bytes
+    def source(path):
+        data = original(path)
+        if path.name == 'call_endpoint_install.py':
+            return ('import json,sys\nfrom pathlib import Path\n'
+                    "print('ARGS', sys.argv[1:], json.loads((Path(__file__).parent/'endpoint.json').read_text()))\n"
+                    'sys.exit(%d)\n' % code).encode()
+        if path.name == 'remote_collector_setup.py':
+            injection = 'from types import SimpleNamespace\npwd.getpwuid=lambda _: SimpleNamespace(pw_dir=' + repr(str(home)) + ')\n'
+            data = data.replace(b"if __name__ == '__main__':", injection.encode() + b"if __name__ == '__main__':")
+        return data
+    monkeypatch.setattr(Path, 'read_bytes', source)
+    connections = local_ssh(monkeypatch)
+    server = {'id':'atlas','name':'192.0.2.10','host':'192.0.2.10','port':22,'username':'dockeruser','fingerprint':'unused'}
+    op = setup.Operation(server, 'call-endpoint', 'remove', {'session_token':'test'}, threading.Lock(),
+                         credential={'password':'one-shot'}, endpoint_config={'endpoint_id':'atlas'})
+    op.keep_logs = keep
+    result = setup.transfer(op)
+    assert (result['ok'], result['state']) == (code == 0, state) and connections == ['atlas']
+    events = []
+    while not op.events.empty(): events.append(op.events.get_nowait())
+    text = ''.join(event.get('text', '') for event in events)
+    assert "ARGS " + str(['--reader', 'dockeruser', '--remove'] + ['--keep-logs'] * keep) + " {'endpoint_id': 'atlas'}" in text
+    assert 'one-shot' not in text and list(home.iterdir()) == []
+    assert not call_endpoint.saved('atlas')['deployed']
 
 
 @pytest.mark.parametrize('disconnect', [False, True])

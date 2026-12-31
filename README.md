@@ -207,7 +207,9 @@ without sudo or a saved server, and waits for startup confirmation. Deployment
 output stays visible until you close it or continue. **Download output** saves the
 transcript; **Saved installs** (also in the main Menu) retains administrator-only
 Install artifacts on Harbour indefinitely, including failed and interrupted
-attempts, with credentials excluded. Tests support
+attempts, with credentials excluded. **Endpoints** also removes an installed
+endpoint: it takes the container, image and files off the host, then releases it in
+Harbour and pauses the recurring tests that used it. Tests support
 up to 60 minutes and multiple named recurring schedules, with **Edit**, **Start
 now**, **Pause / Resume** and per-schedule result history. Running tests show
 directional throughput, loss and jitter with in-place updates every five seconds.

@@ -19,6 +19,7 @@ router = APIRouter()
 DAY = r'\d{2}-\d{2}-\d{2}'
 FILE = r'[a-zA-Z0-9_-]+\.jsonl'
 LIMIT = 32 * 1024 * 1024
+RELEASED = 'Paused: its endpoint was removed. Edit to choose another.'
 
 
 def initialize():
@@ -69,7 +70,11 @@ def saved(id_, secret=False):
     row = store.one('SELECT * FROM call_endpoints WHERE server_id=?', (id_,))
     if not row:
         raise HTTPException(404, 'Configure the remote endpoint first')
-    config = json.loads(row['config'])
+    return view(row, secret)
+
+
+def view(row, secret=False):
+    id_, config = row['server_id'], json.loads(row['config'])
     encrypted = config.pop('token_encrypted')
     config.update(id=id_, server_id=id_, deployed=bool(row['deployed']), directory='~/harbour-c-remote',
                   callback_received=bool(row.get('callback_boot')))
@@ -80,7 +85,16 @@ def saved(id_, secret=False):
 
 @router.get('/api/call-endpoints')
 def listing(user=Depends(auth.authenticated)):
-    return {'endpoints': [saved(row['server_id']) for row in store.rows('SELECT server_id FROM call_endpoints')]}
+    recurring = {row['id']: row['tests'] for row in store.rows(
+        "SELECT json_extract(config,'$.endpoint_id') AS id,COUNT(*) AS tests FROM call_test_schedules GROUP BY 1")}
+    return {'endpoints': [{**view(row), 'recurring_tests': recurring.get(row['server_id'], 0)}
+                          for row in store.rows('SELECT * FROM call_endpoints')]}
+
+
+def changing(address):
+    """Is a deployment or removal of this address in progress?"""
+    from .app import server_lock
+    return server_lock('endpoint:' + address).locked()
 
 
 @router.put('/api/servers/{id_}/call-endpoint')
@@ -94,8 +108,13 @@ def configure(id_: str, body: Settings, user=Depends(auth.admin)):
     lock = server_lock(id_)
     if not lock.acquire(blocking=False):
         raise HTTPException(409, 'Wait for the current host operation to finish')
+    endpoint_lock = None
     try:
         old = store.one('SELECT config FROM call_endpoints WHERE server_id=?', (id_,))
+        reserved = server_lock('endpoint:' + (json.loads(old['config'])['endpoint'] if old else body.endpoint))
+        if not reserved.acquire(blocking=False):
+            raise HTTPException(409, 'Wait for the current operation on this endpoint to finish')
+        endpoint_lock = reserved
         token = (body.token.get_secret_value() if body.token else
                  saved(id_, True)['token'] if old else secrets.token_urlsafe(32))
         config = body.model_dump(exclude={'token'})
@@ -104,6 +123,8 @@ def configure(id_: str, body: Settings, user=Depends(auth.admin)):
                       (id_, json.dumps(config)))
         return saved(id_)
     finally:
+        if endpoint_lock:
+            endpoint_lock.release()
         lock.release()
 
 
@@ -152,11 +173,28 @@ def download(id_: str, day: str, filename: str, user=Depends(auth.authenticated)
                              'Cache-Control': 'no-store'})
 
 
-class Deployment(Settings):
+class SignIn(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     username: str = Field(default='root', pattern=r'^[A-Za-z_][A-Za-z0-9_.-]{0,63}$')
     ssh_port: int = Field(default=22, ge=1, le=65535, strict=True)
     password: SecretStr = Field(min_length=1, max_length=1024)
     fingerprint: str = Field(default='', pattern=r'^(SHA256:[A-Za-z0-9+/]{43})?$')
+
+
+def discover(address, port):
+    from . import ssh
+    try:
+        return ssh.probe_host_key(address, port)['fingerprint']
+    except Exception:
+        raise HTTPException(502, 'Cannot read the SSH host fingerprint. Check the address and SSH port.') from None
+
+
+def refuse_router(address):
+    if store.one("SELECT id FROM servers WHERE host=? AND server_type='openwrt'", (address,)):
+        raise HTTPException(400, 'OpenWrt remains read-only; choose a separate Linux Docker host')
+
+
+class Deployment(SignIn, Settings):
     callback_url: str = Field(max_length=2048)
 
     @field_validator('callback_url')
@@ -173,27 +211,21 @@ class Deployment(Settings):
 
 @router.post('/api/call-endpoints/deploy')
 def deploy(body: Deployment, request: Request, user=Depends(auth.admin)):
-    from . import collector_setup, ssh
+    from . import collector_setup
     from .app import server_lock
     if store.DEMO:
         raise HTTPException(400, 'Remote deployment is disabled in demo mode')
-    if store.one("SELECT id FROM servers WHERE host=? AND server_type='openwrt'", (body.endpoint,)):
-        raise HTTPException(400, 'OpenWrt remains read-only; choose a separate Linux Docker host')
+    refuse_router(body.endpoint)
     lock = server_lock('endpoint:' + body.endpoint)
     with collector_setup.guard:
         if len(collector_setup.operations) >= 4:
             raise HTTPException(429, 'Setup is busy; try again shortly')
         if not lock.acquire(blocking=False):
-            raise HTTPException(409, 'Deployment to this address is already running')
+            raise HTTPException(409, 'Another setup at this address is already running')
         try:
-            fingerprint = body.fingerprint
-            if not fingerprint:
-                # First-use discovery pins the key for this one connection. The
-                # form also accepts an independently verified fingerprint.
-                try:
-                    fingerprint = ssh.probe_host_key(body.endpoint, body.ssh_port)['fingerprint']
-                except Exception:
-                    raise HTTPException(502, 'Cannot read the SSH host fingerprint. Check the address and SSH port.') from None
+            # First-use discovery pins the key for this one connection. The
+            # form also accepts an independently verified fingerprint.
+            fingerprint = body.fingerprint or discover(body.endpoint, body.ssh_port)
             existing = next((r for r in store.rows('SELECT server_id,config FROM call_endpoints')
                              if json.loads(r['config'])['endpoint'] == body.endpoint), None)
             id_ = existing['server_id'] if existing else uuid.uuid4().hex
@@ -279,9 +311,157 @@ def confirm(id_, cancel, seconds=60):
 
 @router.post('/api/call-endpoints/{id_}/check')
 def check_endpoint(id_: str, user=Depends(auth.admin)):
+    if changing(saved(id_)['endpoint']):
+        raise HTTPException(409, 'Wait for the current operation on this endpoint to finish')
     row = store.one('SELECT callback_boot FROM call_endpoints WHERE server_id=?', (id_,))
     status(id_)
     if not row or not row['callback_boot']:
         raise HTTPException(409, 'No startup callback received. Check the callback address and redeploy.')
     store.execute('UPDATE call_endpoints SET deployed=1 WHERE server_id=?', (id_,))
     return saved(id_)
+
+
+class Removal(SignIn):
+    keep_logs: bool = Field(default=False, strict=True)
+
+
+def set_deployed(id_, value):
+    store.execute('UPDATE call_endpoints SET deployed=? WHERE server_id=?', (int(value), id_))
+
+
+def installs(id_, address):
+    """SSH details of earlier setups of this endpoint, the best candidate first."""
+    return store.rows("""SELECT ssh_user,port,fingerprint FROM install_artifacts
+        WHERE kind='call-endpoint' AND action='install' AND target_id=? AND host=?
+        ORDER BY status='succeeded' DESC,sequence DESC""", (id_, address))
+
+
+def running(id_, address):
+    return bool(store.one("""SELECT id FROM network_call_tests WHERE status='running'
+        AND (json_extract(config,'$.endpoint_id')=? OR json_extract(config,'$.endpoint')=?)""", (id_, address)))
+
+
+def answering(id_):
+    """Every released endpoint version serves this token-protected listing."""
+    try:
+        return isinstance(json.loads(fetch(id_, '/logs')).get('days'), list)
+    except (HTTPException, ValueError, AttributeError):
+        return False
+
+
+@router.get('/api/call-endpoints/{id_}/removal')
+def removal(id_: str, user=Depends(auth.admin)):
+    config = saved(id_)
+    last = next(iter(installs(id_, config['endpoint'])), {})
+    return {'id': id_, 'endpoint': config['endpoint'], 'username': last.get('ssh_user') or '',
+            'ssh_port': last.get('port') or 22, 'fingerprint': last.get('fingerprint') or '',
+            'running': running(id_, config['endpoint']),
+            'schedules': [row['name'] for row in store.rows("""SELECT name FROM call_test_schedules
+                WHERE enabled=1 AND json_extract(config,'$.endpoint_id')=? ORDER BY rowid""", (id_,))]}
+
+
+def claim(id_):
+    """Reserve an endpoint for removal. Returns its configuration and the held lock."""
+    from . import call_tests, collector_setup
+    from .app import server_lock
+    address = saved(id_)['endpoint']
+    busy = HTTPException(409, 'Wait for the current operation on this endpoint to finish')
+    with collector_setup.guard:
+        # A deployment through a saved server holds that server's lock instead.
+        if any(op.kind == 'call-endpoint' and op.server['id'] == id_ for op in collector_setup.operations.values()):
+            raise busy
+        lock = server_lock('endpoint:' + address)
+        if not lock.acquire(blocking=False):
+            raise busy
+    try:
+        config = saved(id_, secret=True)
+        if config['endpoint'] != address:
+            raise busy
+        # start_test() checks the lock under the same guard, so a test either
+        # shows up here or sees the lock and does not start.
+        with call_tests.guard:
+            if running(id_, address):
+                raise HTTPException(409, 'Stop the active call test before removing this endpoint')
+        return config, lock
+    except BaseException:
+        lock.release()
+        raise
+
+
+def release(id_):
+    """Forget the endpoint and pause what depended on it. Results and transcripts stay."""
+    from . import call_tests
+    with call_tests.guard, store.db() as con:
+        con.execute('BEGIN IMMEDIATE')
+        paused = con.execute("""UPDATE call_test_schedules SET enabled=0,next_run=NULL,last_outcome=?
+            WHERE enabled=1 AND json_extract(config,'$.endpoint_id')=?""",
+            (RELEASED, id_)).rowcount
+        con.execute('DELETE FROM call_endpoints WHERE server_id=?', (id_,))
+    return paused
+
+
+@router.post('/api/call-endpoints/{id_}/remove')
+def remove(id_: str, body: Removal, request: Request, user=Depends(auth.admin)):
+    from . import collector_setup
+    if store.DEMO:
+        raise HTTPException(400, 'Remote removal is disabled in demo mode')
+    config, lock = claim(id_)
+    try:
+        address = config['endpoint']
+        refuse_router(address)
+        # A changed host key must be entered deliberately: the password goes there.
+        known = next((row['fingerprint'] for row in installs(id_, address) if row['fingerprint']), '')
+        server = {'id': id_, 'name': address, 'host': address, 'port': body.ssh_port, 'username': body.username,
+                  'fingerprint': body.fingerprint or known or discover(address, body.ssh_port)}
+        with collector_setup.guard:
+            if len(collector_setup.operations) >= 4:
+                raise HTTPException(429, 'Setup is busy; try again shortly')
+            op = collector_setup.Operation(server, 'call-endpoint', 'remove', user, lock,
+                                           credential={'password': body.password.get_secret_value()},
+                                           endpoint_config={'endpoint_id': id_})
+            op.keep_logs, op.was_deployed = body.keep_logs, config['deployed']
+            op.redactor.add(config['token'])
+            collector_setup.operations[op.id] = op
+        body.password = SecretStr('')
+        request._body = b''
+    except BaseException:
+        lock.release()
+        raise
+    return collector_setup.response(op, request, user, auth.client_ip(request))
+
+
+def finish_removal(op, result):
+    """Turn the host's report into Harbour's result. Only a verified removal releases."""
+    id_, address, user = op.server['id'], op.server['host'], op.server['username']
+    others = sorted({row['ssh_user'] for row in installs(id_, address)} - {user, None})
+    note = (' Setups at this address also used ' + ', '.join(others) + '; check those accounts for remaining files.' if others else '')
+    alive = answering(id_)
+    if op.was_deployed and (alive or result.get('state') == 'refused'):
+        set_deployed(id_, True)
+    if result.get('ok') and not alive:
+        paused = release(id_)
+        return {'kind': 'result', 'ok': True, 'message': 'Endpoint removed from ' + address + ' and from Harbour.'
+                + (' Recurring tests paused: ' + str(paused) + '.' if paused else '') + note}
+    message = result.get('message', '')
+    if result.get('ok'):
+        message = ('The host reports the endpoint removed, but it still answers at ' + address
+                   + ', so it also runs elsewhere on that host. It stays in Harbour.' + note)
+    elif result.get('state') == 'absent':
+        message = ('No endpoint was found for ' + user + ' on this host. '
+                   + ('It still answers, so another account installed it.' if alive else
+                      'If it was already removed, use Remove from Harbour only.') + note)
+    return {'kind': 'result', 'ok': False, 'message': message}
+
+
+@router.delete('/api/call-endpoints/{id_}')
+def forget(id_: str, request: Request, user=Depends(auth.admin)):
+    if store.DEMO:
+        raise HTTPException(400, 'Endpoint removal is disabled in demo mode')
+    config, lock = claim(id_)
+    try:
+        paused = release(id_)
+    finally:
+        lock.release()
+    auth.log(user['name'], auth.client_ip(request), 'call_endpoint_released',
+             id_ + ' · ' + config['endpoint'] + ' · Harbour only; the host was not changed')
+    return {'ok': True, 'paused': paused}
