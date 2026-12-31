@@ -16,7 +16,7 @@ import qrcode.image.svg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import store
+from . import addresses, store
 
 router = APIRouter(prefix="/api")
 auth_lock = threading.RLock()
@@ -36,8 +36,20 @@ def cookie_name():
 
 
 def allowed_origins():
-    """Exact browser addresses that may sign in, comma-separated in HARBOUR_ORIGIN."""
-    return [value.strip().rstrip("/").lower() for value in os.environ.get("HARBOUR_ORIGIN", "").split(",") if value.strip()]
+    """Exact browser addresses that may sign in, or None when HARBOUR_ORIGIN is not set.
+
+    A value that lists no usable address allows none. It must not count as unset.
+    """
+    configured = os.environ.get("HARBOUR_ORIGIN")
+    if not configured:
+        return None
+    allowed = set()
+    for value in configured.split(","):
+        try:
+            allowed.add(addresses.canonical(value.strip()))
+        except ValueError:
+            pass  # No browser sends this. scripts/start.py reports it.
+    return allowed
 
 
 def trusted_proxies():

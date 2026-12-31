@@ -232,11 +232,12 @@ def test_demo_cannot_open_production_store(client, monkeypatch):
         store.initialize()
 
 
-ADDRESSES = "http://192.0.2.10:8484, https://Harbour.example/,http://harbour-host:8484"
+ADDRESSES = "http://192.0.2.10:8484, https://Harbour.example:443/,http://harbour-host:8484,http://[2001:0db8::0001]:8484,http://plain:80,bad:1"
 
 
 @pytest.mark.parametrize(("origin", "allowed"), [
     ("http://192.0.2.10:8484", True), ("http://harbour-host:8484", True), ("https://harbour.example", True), (None, True),
+    ("http://[2001:db8::1]:8484", True), ("http://plain", True), ("http://plain:80", False), ("bad:1", False),
     ("http://harbour-host", False), ("https://harbour-host:8484", False), ("http://harbour-host:8485", False),
     ("http://harbour-host:8484.evil.example", False), ("http://evil.example/http://harbour-host:8484", False),
     ("http://harbour-host:8484,http://192.0.2.10:8484", False), ("null", False), ("*", False), ("https://evil.example", False)])
@@ -250,7 +251,24 @@ def test_every_listed_address_and_no_other_may_sign_in(client, monkeypatch, orig
         assert response.json() == {"detail": "Origin not allowed"} and not client.cookies
 
 
-@pytest.mark.parametrize("configured", ["", " , ", None])
+@pytest.mark.parametrize("configured", [",", " ", " , ,", "not-an-address"])
+def test_a_setting_without_a_usable_address_allows_none(client, monkeypatch, configured):
+    """Falling back to the request's own Host here would trust any name pointed at this server."""
+    monkeypatch.setenv("HARBOUR_ORIGIN", configured)
+    body = {"name": "admin", "password": "test-password-strong"}
+    for host in ("testserver", "evil.example"):
+        assert client.post("/api/login", json=body, headers={"Host": host, "Origin": "http://" + host}).status_code == 403
+
+
+def test_listed_addresses_may_not_post_to_each_other(client, monkeypatch):
+    monkeypatch.setenv("HARBOUR_ORIGIN", ADDRESSES)
+    body = {"name": "admin", "password": "test-password-strong"}
+    for site, status in (("cross-site", 403), ("same-origin", 200), ("none", 200)):
+        response = client.post("/api/login", json=body, headers={"Origin": "http://harbour-host:8484", "Sec-Fetch-Site": site})
+        assert response.status_code == status, site
+
+
+@pytest.mark.parametrize("configured", ["", None])
 def test_without_a_listed_address_only_the_requested_one_is_allowed(client, monkeypatch, configured):
     if configured is None: monkeypatch.delenv("HARBOUR_ORIGIN", raising=False)
     else: monkeypatch.setenv("HARBOUR_ORIGIN", configured)

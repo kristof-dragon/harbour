@@ -359,6 +359,7 @@ to{transform:translateY(0);opacity:1}
 .service{margin-left:15px}
 .details-grid{grid-template-columns:1fr}
 .login-identity{padding:32px}
+.login-form-wrap{padding:40px 28px}
 .login-copy h1{font-size:2.5rem}
 .login-features{flex-direction:column}
 }
