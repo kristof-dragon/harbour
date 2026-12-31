@@ -889,6 +889,14 @@ body.mobile-panel-open{overflow:hidden}
 .call-tests .call-live-values { gap:10px 24px;margin:12px 0 0;font-size:12px; }
 .call-tests .endpoint-controls { margin:0; }
 .call-tests p.form-error:empty { display:none; }
+.endpoint-row { flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line); }
+.endpoint-row small { color:var(--muted); }
+.endpoint-row .collector-actions { align-items:center; }
+.endpoint-row+#endpoint-form { margin-top:22px; }
+.endpoint-copy b { color:var(--text); }
+.endpoint-impact p:last-child { margin:0; }
+#endpoint-remove-form .check-line { align-items:center;margin-top:14px; }
+.endpoint-remove-actions { justify-content:space-between;align-items:center;flex-wrap:wrap; }
 .network-view { padding:12px 0; }
 /* Saved conclusions stay in a bounded review overlay. */
 .modal.analysis-review-modal { width:min(1180px,100%);height:min(900px,92dvh);max-height:92dvh;display:flex;flex-direction:column;overflow:hidden; }

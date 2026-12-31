@@ -71,8 +71,8 @@ git pull --ff-only
 python3 scripts/start.py
 ```
 
-Deploy or update the remote endpoint through **Call tests → Deploy remote
-endpoint** in the WebUI. It includes the shared build script, service, pinned
+Deploy or update the remote endpoint through **Call tests → Endpoints** in the
+WebUI. It includes the shared build script, service, pinned
 image and protected configuration in `~/harbour-c-remote`.
 
 For a dependency update, check official stable releases and edit

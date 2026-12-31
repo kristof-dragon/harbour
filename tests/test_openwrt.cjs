@@ -51,7 +51,8 @@ let liveTick=1,liveRequests=0;
 const callData={schedules:[],profiles:callProfiles,available:true,tests:[]};
 let callRequest=null,callStopped=false,endpointRequest=null,deployRequest=null;
 const remoteHost={...host,id:'remote',name:'Remote Docker host',host:'192.0.2.10',server_type:'docker'};
-const endpointData={endpoints:[]};
+const endpointData={endpoints:[]},removalRequests=[];let holdRemoval=null;
+const endpointRemoval={id:'remote',endpoint:'192.0.2.50',username:'dockeruser',ssh_port:2222,fingerprint:'SHA256:'+'A'.repeat(43),running:false,schedules:['Evening Teams','<img src=x onerror="window.endpointInjection=true">']};
 let saved=null,markers=[],scheduleRequest=null;
 const server=http.createServer((req,res)=>{try{const file=path.join(process.cwd(),'harbour/static',req.url==='/'?'index.html':req.url.replace('/static/',''));res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':'text/html');res.end(fs.readFileSync(file));}catch{res.writeHead(404).end();}});
 (async()=>{
@@ -72,6 +73,14 @@ const server=http.createServer((req,res)=>{try{const file=path.join(process.cwd(
     endpointData.endpoints=[{id:'remote',server_id:'remote',endpoint:endpointRequest.endpoint,port:endpointRequest.port,http_port:endpointRequest.http_port,deployed:true}];
     await route.fulfill({contentType:'application/x-ndjson',body:[{kind:'started',id:'endpoint-fixture'},{kind:'output',text:'Building endpoint…\n'},{kind:'result',ok:true,endpoint_id:'remote',message:'Endpoint confirmed and reachable.'}].map(x=>JSON.stringify(x)).join('\n')+'\n'});return;
    }
+   else if(url.pathname==='/api/call-endpoints/remote/removal')data=endpointRemoval;
+   else if(url.pathname==='/api/call-endpoints/remote/remove'&&method==='POST'){
+    if(holdRemoval){holdRemoval();return;}
+    removalRequests.push(route.request().postDataJSON());const ok=removalRequests.length>1;
+    if(ok)endpointData.endpoints=[];
+    await route.fulfill({contentType:'application/x-ndjson',body:[{kind:'started',id:'removal-fixture'},{kind:'output',text:'$ docker compose --project-name harbour-c-remote down --rmi local\n'},{kind:'result',ok,message:ok?'Endpoint removed from 192.0.2.50 and from Harbour. Recurring tests paused: 2.':'No endpoint was found for dockeruser on this host.'}].map(x=>JSON.stringify(x)).join('\n')+'\n'});return;
+   }
+   else if(url.pathname==='/api/call-endpoints/remote'&&method==='DELETE'){endpointData.endpoints=[];data={ok:true,paused:2};}
    else if(url.pathname==='/api/call-endpoints/remote/logs')data=url.searchParams.has('day')?{files:[{name:'upload-fixture.jsonl',bytes:200}]}:{days:['26-10-13']};
    else if(url.pathname.endsWith('/call-tests/load-example/analysis'))data={test:callData.tests[0],analysis:{summary:'Receiver impairment was recorded.',root_cause:'not_established',clock_aligned:true,remote_matches:['upload','download'],directions:[{direction:'upload',remote_match:true,summary:{lost_percent:2,jitter_ms:7}},{direction:'download',remote_match:true,summary:{lost_percent:0,jitter_ms:3}}],findings:[{kind:'observation',text:'Upload receiver measured 2.00% UDP packet loss.'}],paths:[],timeline:[],quality:['Fixture evidence'],method:'Run IDs and cookies.'}};
    else if(url.pathname.endsWith('/network/analysis/download')){
@@ -525,6 +534,63 @@ const server=http.createServer((req,res)=>{try{const file=path.join(process.cwd(
   await page.locator('.remote-log-list a').waitFor();
   assert.equal(await page.locator('.remote-log-list a').getAttribute('href'),'/api/call-endpoints/remote/logs/26-10-13/upload-fixture.jsonl');
   await page.getByRole('button',{name:'Close dialog',exact:true}).click();
+  // Removing an installed endpoint, from the same list that deploys new ones.
+  endpointData.endpoints=[{...endpointData.endpoints[0],recurring_tests:2},{id:'waiting',server_id:'waiting',endpoint:'198.51.100.7',port:5201,http_port:31877,deployed:false,recurring_tests:0}];
+  await page.getByRole('button',{name:'Endpoints',exact:true}).click();
+  await page.locator('.endpoint-row').first().waitFor();
+  assert.deepEqual(await page.locator('.endpoint-row .tag').allTextContents(),['Installed','Awaiting confirmation']);
+  assert.match(await page.locator('.endpoint-row').first().textContent(),/192\.0\.2\.50.*5201–5202 · logs 25432 · 2 recurring tests/);
+  assert.equal(await page.locator('.endpoint-row [data-action=endpoint-check]').count(),1);
+  assert.equal(await page.getByRole('button',{name:'Remove 198.51.100.7',exact:true}).count(),1);
+  await page.screenshot({path:'test-results/endpoints.png'});
+  const removeButton=page.locator('.endpoint-row [data-endpoint=remote][data-action=endpoint-remove]');
+  await page.locator('#endpoint-form [name=endpoint]').fill('192.0.2.60');await removeButton.click();
+  await page.getByRole('button',{name:'Keep editing',exact:true}).click();
+  assert.equal(await page.locator('#endpoint-form [name=endpoint]').inputValue(),'192.0.2.60');
+  await removeButton.click();await page.getByRole('button',{name:'Discard changes',exact:true}).click();
+  const removeForm=page.locator('#endpoint-remove-form');await removeForm.waitFor();
+  assert.equal(await removeForm.locator('[name=username]').inputValue(),'dockeruser');
+  assert.equal(await removeForm.locator('[name=ssh_port]').inputValue(),'2222');
+  assert.equal(await removeForm.locator('[name=keep_logs]').isChecked(),false);
+  assert.match(await removeForm.locator('.endpoint-impact').textContent(),/Evening Teams, <img src=x/);
+  await page.screenshot({path:'test-results/endpoint-remove.png'});
+  await page.setViewportSize({width:390,height:844});
+  await page.waitForFunction(()=>document.documentElement.scrollWidth<=innerWidth);
+  await page.screenshot({path:'test-results/endpoint-remove-mobile.png'});
+  await page.setViewportSize({width:1440,height:1000});
+  const confirmRemoval=page.getByRole('button',{name:'Remove endpoint',exact:true});
+  await removeForm.locator('[name=password]').fill('one-shot-removal-fixture');await confirmRemoval.click();
+  await page.locator('#endpoint-progress .collector-status.form-error').waitFor();
+  assert.match(await page.locator('#endpoint-progress .collector-status').textContent(),/No endpoint was found/);
+  await page.waitForFunction(()=>!document.querySelector('#endpoint-remove-form [type=submit]').disabled);
+  assert.equal(await removeForm.locator('[name=password]').inputValue(),'');
+  assert.equal(await page.getByRole('button',{name:'Back to endpoints',exact:true}).isVisible(),false);
+  // Stopping leaves the form ready for another attempt.
+  const held=new Promise(resolve=>{holdRemoval=resolve;});
+  await removeForm.locator('[name=password]').fill('one-shot-removal-fixture');await confirmRemoval.click();await held;
+  assert.equal(await confirmRemoval.isDisabled(),true);
+  await page.getByRole('button',{name:'Stop removal',exact:true}).click();holdRemoval=null;
+  await page.waitForFunction(()=>!document.querySelector('#endpoint-remove-form [type=submit]').disabled);
+  assert.match(await page.locator('#endpoint-progress .collector-status').textContent(),/stopped/);
+  await removeForm.locator('[name=keep_logs]').check();
+  await removeForm.locator('[name=password]').fill('one-shot-removal-fixture');await confirmRemoval.click();
+  await page.getByRole('button',{name:'Back to endpoints',exact:true}).waitFor();
+  assert.equal(await confirmRemoval.isVisible(),false);
+  assert.deepEqual(removalRequests,[false,true].map(keep_logs=>({username:'dockeruser',ssh_port:2222,fingerprint:endpointRemoval.fingerprint,keep_logs,password:'one-shot-removal-fixture'})));
+  assert.equal(await page.getByRole('link',{name:'Download output',exact:true}).getAttribute('href'),'/api/install-artifacts/removal-fixture/download');
+  await page.screenshot({path:'test-results/endpoint-removed.png'});
+  await page.getByRole('button',{name:'Back to endpoints',exact:true}).click();
+  await page.locator('#endpoint-form').waitFor();assert.equal(await page.locator('.endpoint-row').count(),0);
+  // Harbour-only release has its own confirmation and sends no credentials.
+  endpointData.endpoints=[{id:'remote',server_id:'remote',endpoint:'192.0.2.50',port:5201,http_port:25432,deployed:true,recurring_tests:2}];
+  await page.evaluate(()=>endpointSetup());await removeButton.click();
+  await page.getByRole('button',{name:'Remove from Harbour only',exact:true}).click();
+  assert.match(await page.locator('.modal').textContent(),/pauses its 2 recurring tests.*keeps running/);
+  await page.screenshot({path:'test-results/endpoint-forget.png'});
+  await page.getByRole('button',{name:'Remove from Harbour',exact:true}).click();
+  await page.locator('.modal').waitFor({state:'detached'});
+  assert.equal(endpointData.endpoints.length,0);assert.equal(removalRequests.length,2);
+  assert.equal(await page.evaluate(()=>Boolean(window.endpointInjection)),false);
   await page.evaluate(()=>onboard());
   assert.equal(await page.locator('[name=server_type] option').count(),3);
   await page.locator('[name=server_type]').selectOption('openwrt');

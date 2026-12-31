@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import queue
 import secrets
 import shlex
@@ -57,6 +58,8 @@ class Operation:
         self.ephemeral = credential is not None
         self.credential = credential
         self.endpoint_config = endpoint_config
+        self.keep_logs, self.was_deployed = False, False  # Endpoint removal only.
+        self.released = None  # Final message once Harbour has released the endpoint.
         self.artifact = False
         self.redactor = install_artifacts.Redactor()
         self.redactor.add((credential or {}).get('password'))
@@ -148,6 +151,7 @@ def transfer(op):
     if op.kind == 'call-endpoint':
         from . import call_endpoint
         config['endpoint'] = op.endpoint_config or call_endpoint.saved(server['id'], secret=True)
+        config['keep_logs'] = op.keep_logs
         for key in ('token', 'callback_token'):
             op.redactor.add(config['endpoint'].get(key))
     credential = None
@@ -160,6 +164,10 @@ def transfer(op):
         client = ssh.connect(server, cancel=op.cancel, **credential)
         credential.clear()
         client.get_transport().set_keepalive(20)
+        if op.action == 'remove':
+            # From here the remote state can change, so tests stop choosing this
+            # endpoint. A failed sign-in never reaches this point.
+            call_endpoint.set_deployed(server['id'], False)
         source = Path(__file__).with_name('remote_collector_setup.py').read_bytes()
         bootstrap = "import sys;exec(compile(sys.stdin.buffer.read(%d),'<harbour-setup>','exec'))" % len(source)
         command = '/bin/sh -c ' + shlex.quote(ssh.REMOTE_ENV + '\nexec python3 -u -c ' + shlex.quote(bootstrap))
@@ -220,10 +228,32 @@ def transfer(op):
         op.cancel.unbind()
 
 
+def report_release(op, username, address, result):
+    """Record and send a finished removal.
+
+    The endpoint is already gone from Harbour. A storage or delivery problem from
+    here on, or a dialog closed meanwhile, must not turn that into a failure.
+    """
+    op.released = result['message']
+    for step in (lambda: op.finish('succeeded', op.released),
+                 lambda: auth.log(username, address, 'collector_setup_succeeded',
+                                  op.server['id'] + ' · ' + op.kind + ' · ' + op.action + ' · install:' + op.id),
+                 lambda: op.queue_event(result)):
+        try:
+            step()
+        except Exception:
+            logging.getLogger(__name__).exception('Endpoint released, but its removal could not be fully recorded')
+
+
 def worker(op, username, address):
     try:
         result = transfer(op)
-        if op.kind == 'call-endpoint' and result.get('ok'):
+        if op.kind == 'call-endpoint' and op.action == 'remove':
+            from . import call_endpoint
+            result = call_endpoint.finish_removal(op, result)
+            if result['ok']:
+                return report_release(op, username, address, result)
+        elif op.kind == 'call-endpoint' and result.get('ok'):
             if op.ephemeral:
                 from . import call_endpoint
                 op.emit({'kind': 'output', 'text': 'Docker started. Waiting for its startup confirmation and checking HTTP access…\n'})
@@ -239,6 +269,7 @@ def worker(op, username, address):
         message = ('Host fingerprint mismatch. Verify the server identity before retrying.' if isinstance(exc, ssh.HostKeyMismatch)
                    else 'SSH sign-in failed. Check the username and password.' if isinstance(exc, paramiko.AuthenticationException)
                    else exc.detail if op.ephemeral and isinstance(exc, HTTPException)
+                   else 'Endpoint removal stopped. Check SSH, Python 3.9+ and Docker access, then retry. The endpoint stays in Harbour. No sudo is used.' if op.action == 'remove'
                    else 'Endpoint setup stopped. Check SSH, Python 3.9+, Docker access and the callback address. No sudo is used.' if op.ephemeral
                    else 'Setup or its sudo prompt timed out. Check the host before retrying; completed steps are retained.' if isinstance(exc, TimeoutError)
                    else 'Setup stopped. Check SSH access, Python 3.9+, and the host service before retrying; completed steps are retained.')
@@ -257,6 +288,8 @@ def worker(op, username, address):
         auth.log(username, address, 'collector_setup_stopped', op.server['id'] + ' · ' + op.kind + ' · ' + op.action + ' · install:' + op.id)
     finally:
         try:
+            if op.released:
+                op.finish('succeeded', op.released)  # No effect unless the first attempt failed.
             op.finish('stopped' if op.cancel.is_set() else 'failed',
                       'Setup stopped. Completed steps remain on the host; remote state is unconfirmed.'
                       if op.cancel.is_set() else 'Setup ended without a saved result. Check the host before retrying.')
@@ -325,6 +358,8 @@ def start(id_: str, kind: Literal['resources', 'logins', 'call-endpoint'], body:
     with guard:
         if len(operations) >= 4:
             raise HTTPException(429, 'Collector setup is busy. Try again shortly.')
+        if kind == 'call-endpoint' and call_endpoint.changing(call_endpoint.saved(id_)['endpoint']):
+            raise HTTPException(409, 'Wait for the current operation on this endpoint to finish')
         if not lock.acquire(blocking=False):
             raise HTTPException(409, 'Wait for the current host operation to finish')
         try:

@@ -170,6 +170,8 @@ Neither token is the one-shot SSH password. Startup confirmation does not claim
 that the UDP path is healthy; the traffic test establishes that evidence.
 Closing the deployment overlay stops its SSH connection; completed remote steps
 remain. It does not erase logs or install host packages or firewall rules.
+While a stopped deployment's Docker command is still finishing on the host, a new
+deployment or removal there is refused with a request to retry shortly (0.1.60+).
 
 ### Install artifacts (0.1.37+)
 
@@ -179,7 +181,7 @@ output from following new lines. For long output, the browser shows the latest
 150,000 characters; the download contains the complete saved transcript.
 
 Every accepted setup attempt creates an **Install** artifact on the Harbour
-server, including resource/login collector pushes and installations. Open
+server, including resource/login collector pushes, installations and endpoint removals. Open
 **Saved installs** from Call tests, the installer, or the main Menu to view and
 download previous attempts. This is administrator-only and works without SSH
 or a reachable remote endpoint. Older artifacts remain available through the
@@ -213,6 +215,59 @@ storage availability. The existing 1 MB setup-stream limit still stops excessive
 output and records that limit, rather than silently treating a partial log as a
 successful install. This feature records new attempts after upgrading; previous
 versions' discarded output cannot be reconstructed.
+
+### Remove an endpoint (0.1.60+)
+
+Open **Call tests → Endpoints** and press **Remove** beside the endpoint. The list
+shows every endpoint, installed or awaiting confirmation. Harbour fills in the
+SSH account, port and host fingerprint from the last install; enter the one-shot
+SSH password. It is handled exactly as for deployment and no sudo is used.
+A running call test must be stopped first.
+
+| Place | What happens |
+|---|---|
+| Remote host | The container, its network and its built image are removed, then `~/harbour-c-remote` and upload files left in the home folder by earlier setups |
+| Remote logs | Deleted, unless you tick **Keep a copy of the remote logs on the host**, which moves them to `~/harbour-c-remote-logs-DATE-TIME` |
+| Harbour | The endpoint is removed. Recurring tests that used it are paused; **Edit** them to choose another endpoint |
+| Kept | Test results, collected evidence, reports and **Saved installs**, including this removal's transcript |
+
+Collect missing evidence from **Analysis** before removing: for a test whose
+collection was incomplete, the remote logs hold the only copy.
+
+Ownership is checked before anything changes. Removal is refused if the folder
+belongs to another Harbour entry or another account, the container was installed
+by another SSH account, or a setup is still running on the host. No file is
+deleted until the container is gone and the endpoint has stopped answering, and
+Harbour then checks the address itself before removing its own entry.
+
+If a removal is interrupted, the endpoint stays listed as **Awaiting
+confirmation**. Press **Remove** again to finish. If the host had already
+finished, that reports that no endpoint was found: use **Remove from Harbour
+only**. If the endpoint is in fact still running, use **Check connection**. A
+deployment is never blocked by an unfinished removal.
+
+Files Harbour did not create, including anything you added to `logs/`, are never
+deleted. They are listed in the output and left in
+`~/harbour-c-remote-removed-ID-DATE-TIME`. Old uploads are recognised by
+their contents, so your own backups with similar names are left alone; uploads
+newer than 20 minutes stay, in case they belong to a setup in progress. Docker's shared build cache and
+your firewall rules are not changed.
+
+**Remove from Harbour only** removes the entry and pauses its recurring tests
+without contacting the host. Use it when the host is gone, no longer accepts SSH
+passwords, or the endpoint was already removed. If the host still runs the
+endpoint, it keeps running with its ports open. To clean up by hand, sign in with
+the account that installed it. Compose must not run from a folder with an unrelated
+`.env` file, hence the first line:
+
+```sh
+cd /
+docker compose --project-name harbour-c-remote down --rmi local
+rm -rf ~/harbour-c-remote
+ls -d ~/harbour-c-remote-*    # Earlier uploads; delete the ones you do not need.
+```
+
+### Remote files
 
 The deployment always lives in the SSH user's **`~/harbour-c-remote`**:
 

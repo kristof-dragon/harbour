@@ -395,7 +395,7 @@ function finishDiscard(discard){
 }
 window.addEventListener('beforeunload',event=>{if(overlayDirty()){event.preventDefault();event.returnValue='';}});
 // Guard navigation between overlays as well as closing by X, Escape or backdrop.
-const overlayNavigation=new Set(['recorder-setup','recorder-remove','boot-history','resource-card-settings','notification-settings','job','prune','visuals','global-settings','server-settings','onboard','edit-connection','account','users','remove-user','remove-server','monitoring','security','security-policy','security-log','install-artifacts','install-artifact','footprint','resource-settings','bridge','bridge-record','bridge-matches','bridge-profile-history','bridge-identity-remove','bridge-profile-edit','mfa-begin','mfa-disable','mfa-recovery','warnings','updates','notifications','tasks','select-server','notice-server','logout']);
+const overlayNavigation=new Set(['recorder-setup','recorder-remove','boot-history','resource-card-settings','notification-settings','job','prune','visuals','global-settings','server-settings','onboard','edit-connection','account','users','remove-user','remove-server','monitoring','security','security-policy','security-log','install-artifacts','install-artifact','endpoint-setup','endpoint-remove','endpoint-forget','footprint','resource-settings','bridge','bridge-record','bridge-matches','bridge-profile-history','bridge-identity-remove','bridge-profile-edit','mfa-begin','mfa-disable','mfa-recovery','warnings','updates','notifications','tasks','select-server','notice-server','logout']);
 document.addEventListener('click',event=>{const action=event.target.closest('[data-action]')?.dataset.action;if(overlayNavigation.has(action)&&overlayDirty()){event.preventDefault();event.stopImmediatePropagation();const target=event.target.closest('[data-action]');requestDiscard(()=>target.click());}},true);
 let previousFocus=null;
 function modal(title,content,wide=false){
@@ -617,7 +617,7 @@ document.addEventListener('click',async event=>{
 });
 document.addEventListener('submit',async event=>{
   if(event.target.id==='warning-history-filter')return;
-  if(['resource-settings-form','report-policy','report-range','bridge-settings','bridge-annotation','bridge-identity','bridge-profile-form','login-filter','incident-filters','incident-brief-form','endpoint-form','call-test-form','modem-settings-form'].includes(event.target.id)||event.target.matches('.collector-sudo-form'))return;
+  if(['resource-settings-form','report-policy','report-range','bridge-settings','bridge-annotation','bridge-identity','bridge-profile-form','login-filter','incident-filters','incident-brief-form','endpoint-form','endpoint-remove-form','call-test-form','modem-settings-form'].includes(event.target.id)||event.target.matches('.collector-sudo-form'))return;
   event.preventDefault();const form=event.target;if(form.dataset.busy)return;const data=Object.fromEntries(new FormData(form));const submit=$('[type=submit]',form);const restoreForm=busyOnboarding(form);$('.form-error',form).textContent='';
   try{
     if(monitorForms.has(form.id)){await handleMonitorForm(form,data);return;}

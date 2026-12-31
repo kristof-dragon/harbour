@@ -1,7 +1,7 @@
 'use strict';
 let collectorTransfer=null;
-function collectorProgress(label='Collector setup output'){
-  return `<div class="collector-progress" hidden><p class="collector-status" role="status"></p><div class="collector-actions"><a class="collector-download" hidden>Download output</a>${button('collector-cancel','Stop setup','','ghost small')}</div><pre class="collector-output" tabindex="0" aria-label="${e(label)}"></pre><div class="collector-password"></div><p class="hint collector-retention">Install output is saved on Harbour indefinitely. Closing this dialog stops an active setup; completed steps remain on the host.</p></div>`;
+function collectorProgress(label='Collector setup output',stop='Stop setup'){
+  return `<div class="collector-progress" hidden><p class="collector-status" role="status"></p><div class="collector-actions"><a class="collector-download" hidden>Download output</a>${button('collector-cancel',stop,'','ghost small')}</div><pre class="collector-output" tabindex="0" aria-label="${e(label)}"></pre><div class="collector-password"></div><p class="hint collector-retention">Install output is saved on Harbour indefinitely. Closing this dialog stops an active setup; completed steps remain on the host.</p></div>`;
 }
 function collectorSetupControls(s,kind){
   return `<section class="collector-setup" data-server="${e(s.id)}" data-kind="${kind}" aria-label="Push collector to host">
