@@ -35,6 +35,11 @@ def cookie_name():
     return "__Host-harbour_session" if secure_cookie() else "harbour_session"
 
 
+def allowed_origins():
+    """Exact browser addresses that may sign in, comma-separated in HARBOUR_ORIGIN."""
+    return [value.strip().rstrip("/").lower() for value in os.environ.get("HARBOUR_ORIGIN", "").split(",") if value.strip()]
+
+
 def trusted_proxies():
     networks = [ipaddress.ip_network(s.strip(), strict=False) for s in
                 os.environ.get("HARBOUR_TRUSTED_PROXIES", "").split(",") if s.strip()]

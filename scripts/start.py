@@ -11,9 +11,9 @@ import sys
 import tempfile
 
 if __package__:
-    from .setup_env import show_connections
+    from .setup_env import origin, show_connections
 else:
-    from setup_env import show_connections
+    from setup_env import origin, show_connections
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP_KEYS = {"HARBOUR_ADMIN", "HARBOUR_ADMIN_PASSWORD_HASH", "HARBOUR_BOOTSTRAP_ID", "HARBOUR_PASSWORD"}
@@ -38,6 +38,14 @@ def read_env(path):
     if values.get("FIRST_RUN", "").lower() not in ("true", "false"):
         raise RuntimeError("Set FIRST_RUN=True for initial setup, or False for an existing database.")
     return text, values
+
+
+def browser_addresses(values):
+    """Check each address now. A mistyped one would otherwise only show up as a refused sign-in."""
+    try:
+        return [origin(value, https=value.lower().startswith("https:")) for value in values.get("HARBOUR_ORIGIN", "").split(",") if value]
+    except ValueError as error:
+        raise RuntimeError("Check HARBOUR_ORIGIN in .env. " + str(error) + " Separate several addresses with commas, without spaces.") from None
 
 
 def cleaned_env(text):
@@ -87,6 +95,7 @@ def start():
     else:
         from resource_profile import validate
     validate(values)
+    addresses = browser_addresses(values)
     first_run = values["FIRST_RUN"].lower() == "true"
     if first_run and not all(values.get(k) for k in BOOTSTRAP_KEYS - {"HARBOUR_PASSWORD"}):
         raise RuntimeError("First-run fields are incomplete. Use scripts/setup_env.py for a new installation.")
@@ -108,7 +117,9 @@ def start():
     if expected != "0" and not any(address.rsplit(":", 1)[-1] == expected for address in published.splitlines()):
         raise RuntimeError("Docker's published port does not match HARBOUR_PORT. Check Compose overrides and recreate the container.")
     show_connections(values, published)
-    print("Harbour is healthy. Open " + values.get("HARBOUR_ORIGIN", "your configured origin") + ".")
+    print("Harbour is healthy. Open " + (" or ".join(addresses) or "your configured origin") + ".")
+    if values.get("HARBOUR_SECURE_COOKIE", "false").lower() == "true" and any(a.lower().startswith("http:") for a in addresses):
+        print("Note: HARBOUR_SECURE_COOKIE=true keeps browsers signed in over HTTPS only. The http:// addresses will not stay signed in.")
     print("FIRST_RUN=False is set. Keep .env / HARBOUR_SECRET and the data volume backed up securely.")
 
 

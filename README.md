@@ -21,6 +21,8 @@ The interactive setup creates `.env`, generates the application secret, and stor
 
 For Nginx Proxy Manager on a separate instance, choose setup option **2**. In NPM, forward **HTTP** to the Harbour host’s LAN IP and your selected port (for example, **8384**), and enable HTTPS for your configured hostname. The container’s internal port remains **8080**.
 
+To reach Harbour at more than one address, such as an IP address and a host name, list each one in `HARBOUR_ORIGIN` in `.env`, separated by commas without spaces, then run `python3 scripts/start.py`. For example: `HARBOUR_ORIGIN=http://192.168.1.10:8080,http://harbour-host:8080`. Each must match the browser's address exactly, including `http://` or `https://` and the port. Signing in from any other address shows **Origin not allowed**. Each address has its own sign-in, and `HARBOUR_SECURE_COOKIE=true` works with HTTPS addresses only.
+
 Open your configured URL and sign in. Use **Menu → Add server** to connect a Linux or macOS host with Python 3.9+. The OS is detected automatically. Choose **Docker host** (also requires Docker, Compose v2 and an SSH account with Docker access) or **Plain server** for resource monitoring. Fetch and accept its host fingerprint, then generate or import an SSH key and install it from the form using a one-time password, or copy it manually. Optional password login is available after acknowledging its warning. Use **Server settings → Edit SSH connection** to switch authentication methods or replace keys without deleting the server.
 
 ### The Bridge

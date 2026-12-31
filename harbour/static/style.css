@@ -262,6 +262,8 @@ to{transform:translateY(0);opacity:1}
 .login-form>p{color:var(--muted);margin-bottom:28px}
 .login-form label{display:flex;flex-direction:column;gap:7px;margin:18px 0;color:var(--muted);font-size:.9rem}
 .login-form .primary{width:100%;margin-top:8px;padding:11px}
+/* iOS zooms the page into any field below 16px, pushing the form off the screen. */
+@media(pointer:coarse){.login-form input{font-size:16px}}
 .login-form .demo-entry{margin-top:25px;border-top:1px solid var(--line);padding-top:24px}
 .login-form .demo-entry p{font-size:.86rem}
 .login-form .demo-entry button{width:100%}

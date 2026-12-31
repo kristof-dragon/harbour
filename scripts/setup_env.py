@@ -32,6 +32,13 @@ def origin(value, https=True):
     return value.rstrip("/")
 
 
+def origins(value, https=True):
+    addresses = [origin(v.strip(), https) for v in value.split(",") if v.strip()]
+    if not addresses:
+        raise ValueError("Enter at least one address.")
+    return ",".join(addresses)
+
+
 def proxies(value):
     networks = [ipaddress.ip_network(v.strip(), strict=False) for v in value.split(",") if v.strip()]
     if not networks or any(n.prefixlen == 0 for n in networks):
@@ -144,7 +151,7 @@ def main():
         values["HARBOUR_SECURE_COOKIE"] = "false"
         values["HARBOUR_TRUSTED_PROXIES"] = ""
     else:
-        values["HARBOUR_ORIGIN"] = ask("Public-facing internal HTTPS origin (e.g. https://harbour.home.example)", validate=origin)
+        values["HARBOUR_ORIGIN"] = ask("Public-facing internal HTTPS origin (e.g. https://harbour.home.example; separate several with commas)", validate=origins)
         values["HARBOUR_SECURE_COOKIE"] = "true"
         print("Use NPM's IP as seen by Harbour; preferably a fixed IP on a dedicated proxy network.")
         values["HARBOUR_TRUSTED_PROXIES"] = ask("Trusted proxy IP(s) or dedicated CIDR(s), comma-separated", validate=proxies)

@@ -230,3 +230,36 @@ def test_demo_cannot_open_production_store(client, monkeypatch):
     monkeypatch.setattr(store, "DEMO", False)
     with pytest.raises(RuntimeError, match="separate directory"):
         store.initialize()
+
+
+ADDRESSES = "http://192.0.2.10:8484, https://Harbour.example/,http://harbour-host:8484"
+
+
+@pytest.mark.parametrize(("origin", "allowed"), [
+    ("http://192.0.2.10:8484", True), ("http://harbour-host:8484", True), ("https://harbour.example", True), (None, True),
+    ("http://harbour-host", False), ("https://harbour-host:8484", False), ("http://harbour-host:8485", False),
+    ("http://harbour-host:8484.evil.example", False), ("http://evil.example/http://harbour-host:8484", False),
+    ("http://harbour-host:8484,http://192.0.2.10:8484", False), ("null", False), ("*", False), ("https://evil.example", False)])
+def test_every_listed_address_and_no_other_may_sign_in(client, monkeypatch, origin, allowed):
+    monkeypatch.setenv("HARBOUR_ORIGIN", ADDRESSES)
+    client.cookies.clear()
+    response = client.post("/api/login", json={"name": "admin", "password": "test-password-strong"},
+                           headers={"Origin": origin} if origin else {})
+    assert response.status_code == (200 if allowed else 403), response.text
+    if not allowed:
+        assert response.json() == {"detail": "Origin not allowed"} and not client.cookies
+
+
+@pytest.mark.parametrize("configured", ["", " , ", None])
+def test_without_a_listed_address_only_the_requested_one_is_allowed(client, monkeypatch, configured):
+    if configured is None: monkeypatch.delenv("HARBOUR_ORIGIN", raising=False)
+    else: monkeypatch.setenv("HARBOUR_ORIGIN", configured)
+    body = {"name": "admin", "password": "test-password-strong"}
+    assert client.post("/api/login", json=body, headers={"Origin": "http://testserver"}).status_code == 200
+    assert client.post("/api/login", json=body, headers={"Origin": "http://other"}).status_code == 403
+
+
+def test_wildcards_are_not_patterns(client, monkeypatch):
+    monkeypatch.setenv("HARBOUR_ORIGIN", "*,http://*:8484")
+    for origin in ("http://harbour-host:8484", "https://evil.example"):
+        assert client.post("/api/login", json={}, headers={"Origin": origin}).status_code == 403

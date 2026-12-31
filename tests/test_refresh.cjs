@@ -77,7 +77,7 @@ const server=http.createServer((req,res)=>{const file=path.join(process.cwd(),'h
  await page.getByRole('button',{name:'Close server list',exact:true}).click();await page.reload();assert.equal(await page.locator('#server-filters-panel').getAttribute('open'),null);
  await page.setViewportSize({width:1280,height:800});await page.getByRole('button',{name:'Refresh all servers',exact:true}).click();assert.equal(refreshAll,1);
  // Live bar animation is the same object across one-second job polls, even with new log output.
- await page.evaluate(()=>openJob('task'));await page.waitForTimeout(100);await page.evaluate(()=>{window.bar=document.querySelector('#job-progress .job-indeterminate i');window.animation=bar.getAnimations()[0];window.animationStart=animation.startTime;window.output=document.querySelector('#job-output');output.scrollTop=0;});
+ await page.evaluate(()=>openJob('task'));await page.waitForTimeout(100);await page.evaluate(async()=>{window.bar=document.querySelector('#job-progress .job-indeterminate i');window.animation=bar.getAnimations()[0];await animation.ready;/* No start time exists before the first painted frame. */window.animationStart=animation.startTime;window.output=document.querySelector('#job-output');output.scrollTop=0;});
  job.output+='\nAnother layer';await page.waitForTimeout(2200);
  assert.deepEqual(await page.evaluate(()=>({node:bar===document.querySelector('#job-progress .job-indeterminate i'),animation:animation===bar.getAnimations()[0],start:animationStart===animation.startTime,scroll:output.scrollTop})),{node:true,animation:true,start:true,scroll:0});
  assert.match(await page.locator('#job-progress').textContent(),/Elapsed/);

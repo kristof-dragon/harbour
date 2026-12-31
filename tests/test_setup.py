@@ -87,6 +87,44 @@ def test_invalid_proxy_origins(value):
         setup_env.origin(value)
 
 
+def test_setup_accepts_several_https_origins():
+    assert setup_env.origins(" https://a.test/ ,https://b.test:8443,") == "https://a.test,https://b.test:8443"
+    for value in ("", " , ", "https://a.test,http://b.test", "https://a.test,b.test"):
+        with pytest.raises(ValueError):
+            setup_env.origins(value)
+
+
+def started(seed, monkeypatch, capsys, **changes):
+    path = start.ROOT / ".env"; path.unlink()
+    setup_env.write_env(path, {**seed, "FIRST_RUN": "False", **changes})
+    calls = []
+    def compose(*args, **kwargs):
+        calls.append(args)
+        return "0.0.0.0:8080\n" if args[0] == "port" else '{"clean":true}'
+    monkeypatch.setattr(start, "compose", compose)
+    try:
+        start.start()
+    finally:
+        started.calls = calls
+    return capsys.readouterr().out
+
+
+def test_start_lists_every_browser_address(seed, monkeypatch, capsys):
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="http://192.0.2.10:8484,http://harbour-host:8484")
+    assert "Open http://192.0.2.10:8484 or http://harbour-host:8484." in out and "SECURE_COOKIE" not in out
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="https://harbour.test,http://harbour-host:8484", HARBOUR_SECURE_COOKIE="true")
+    assert "will not stay signed in" in out
+    out = started(seed, monkeypatch, capsys, HARBOUR_ORIGIN="https://harbour.test", HARBOUR_SECURE_COOKIE="true")
+    assert "will not stay signed in" not in out
+
+
+@pytest.mark.parametrize("value", ["harbour-host:8484", "http://harbour-host:8484/path", "http://a:8484,harbour-host:8484", "*", "http://*:8484"])
+def test_start_refuses_a_mistyped_address_before_touching_docker(seed, monkeypatch, capsys, value):
+    with pytest.raises(RuntimeError, match="Check HARBOUR_ORIGIN in .env"):
+        started(seed, monkeypatch, capsys, HARBOUR_ORIGIN=value)
+    assert started.calls == []
+
+
 def test_proxy_and_bind_validation():
     assert setup_env.origin("https://harbour.test:8443/") == "https://harbour.test:8443"
     assert setup_env.proxies("192.0.2.200,2001:db8::200") == "192.0.2.200/32,2001:db8::200/128"
